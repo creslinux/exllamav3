@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 import os
 import torch
 
@@ -11,10 +12,10 @@ logger = logging.getLogger("exllamav3")
 
 _EXL3_INNER_GRAPHS_OFF = os.environ.get("EXL3_GRAPHS", "1") == "0"
 _DECODE_GRAPH_ENABLE = (os.environ.get("EXL3_DECODE_GRAPH", "1") != "0") and _EXL3_INNER_GRAPHS_OFF
-_BT_WIDTH_BUCKETS = (16, 32, 64)
-_SEQ_BUCKETS = (256, 1024, 2048, 4096, 8192, 16384)
+_BT_WIDTH_BUCKETS = (64, 256)
+_SEQ_BUCKETS = (256, 1024, 2048, 4096, 8192, 16384, 65536)
 _MAX_GRAPH_BSZ = 64
-_MAX_CACHED_GRAPHS = 64
+_MAX_CACHED_GRAPHS = 256
 
 
 def _pick_bt_bucket(num_pages: int) -> int | None:
@@ -84,7 +85,10 @@ class DecodeGraphRunner:
         self._stream: torch.cuda.Stream | None = None
         self._warmed_keys: set = set()
         self._failed_keys: dict = {}
-        self._slots: dict[tuple, _GraphSlot] = {}
+        self._slots: OrderedDict[tuple, _GraphSlot] = OrderedDict()
+        self._stat_hits = 0
+        self._stat_caps = 0
+        self._stat_evicts = 0
 
     def clear(self):
         self._slots.clear()
@@ -204,6 +208,14 @@ class DecodeGraphRunner:
         slot = self._slots.get(key)
 
         if slot is not None:
+            self._slots.move_to_end(key)
+            self._stat_hits += 1
+            if (self._stat_hits & 1023) == 0:
+                logger.info(
+                    f"[DecodeGraph] hits={self._stat_hits} caps={self._stat_caps} "
+                    f"evicts={self._stat_evicts} slots={len(self._slots)}/{_MAX_CACHED_GRAPHS} "
+                    f"last_bsz={bsz} bt={bt_bucket}"
+                )
             h_pre = self._run_prefix(x, params)
             slot.static_x.copy_(h_pre)
 
@@ -231,8 +243,9 @@ class DecodeGraphRunner:
                 params["export_states"] = _clone_export_states(slot.export_states)
             return slot.graph_out.clone()
 
-        if len(self._slots) >= _MAX_CACHED_GRAPHS:
-            return None
+        while len(self._slots) >= _MAX_CACHED_GRAPHS:
+            self._slots.popitem(last = False)
+            self._stat_evicts += 1
 
         if self._pool is None:
             self._pool = torch.cuda.graph_pool_handle()
@@ -307,6 +320,7 @@ class DecodeGraphRunner:
             torch.cuda.current_stream(dev).wait_stream(self._stream)
             slot.graph = g
             self._slots[key] = slot
+            self._stat_caps += 1
             slot.graph.replay()
             if slot.export_states:
                 params["export_states"] = _clone_export_states(slot.export_states)
