@@ -822,13 +822,24 @@ class Generator:
                 deferred = prefilling
             else:
                 self.prefill_cooldown_left = self.prefill_cooldown
-                selected = prefilling[self.prefill_rotation % len(prefilling)]
-                self.prefill_rotation += 1
-                deferred = [job for job in prefilling if job is not selected]
+                if os.environ.get("EXL3_BATCHED_PREFILL", "1") != "0" and len(prefilling) >= 2:
+                    deferred = []
+                else:
+                    selected = prefilling[self.prefill_rotation % len(prefilling)]
+                    self.prefill_rotation += 1
+                    deferred = [job for job in prefilling if job is not selected]
         else:
             self.prefill_cooldown_left = 0
-        for job in list(self.active_jobs):
-            if any(job is d for d in deferred):
+        non_deferred = [job for job in list(self.active_jobs) if not any(job is d for d in deferred)]
+        batched_done = set()
+        if len(non_deferred) >= 2:
+            try:
+                batched_done = self._try_batched_prefill(non_deferred, chunk_size, results)
+            except Exception as e:
+                print(f"[BP-ERR] {type(e).__name__}: {e}", flush=True)
+                batched_done = set()
+        for job in non_deferred:
+            if job in batched_done:
                 continue
             try:
                 job.prefill(results, chunk_size)
@@ -2365,6 +2376,262 @@ class Generator:
             "error": error,
         })
 
+
+
+    def _try_batched_prefill(self, jobs: list, chunk_size: int | None, results: list) -> set:
+        if os.environ.get("EXL3_BATCHED_PREFILL", "1") == "0":
+            return set()
+        if self.pipeline is not None or self.dflash_draft or len(jobs) < 2:
+            return set()
+
+        from ..constants import PAGE_SIZE
+
+        ready = []
+        seen_uncached_pages = set()
+        for job in jobs:
+            if len(job.sequences) != 1 or job.embeddings or job.alt_rope_freqs is not None:
+                continue
+            seq = job.sequences[0]
+            if seq.prefill_complete:
+                continue
+            if job.time_first_prefill is None:
+                job.time_first_prefill = time.time()
+            cp_pos = job.recurrent_state.position if job.recurrent_state is not None else -1
+            prefill_start = seq.kv_position
+            prefill_end = min(((prefill_start + self.max_chunk_size) // PAGE_SIZE) * PAGE_SIZE, len(seq.sequence_ids) - 1)
+            p0 = prefill_start // PAGE_SIZE
+            p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+            for local_idx in range(p0, p1):
+                if 0 <= cp_pos <= seq.kv_position:
+                    break
+                page = seq.allocated_pages[local_idx]
+                if page.kv_position == PAGE_SIZE:
+                    prefill_start = (local_idx + 1) * PAGE_SIZE
+                    seq.kv_position = prefill_start
+                    job.cached_pages += 1
+                    page.can_revert = False
+                else:
+                    break
+            p0 = prefill_start // PAGE_SIZE
+            for local_idx in range(p0, p1):
+                if 0 <= cp_pos <= seq.kv_position:
+                    break
+                page = seq.allocated_pages[local_idx]
+                if page.kv_position == PAGE_SIZE:
+                    prefill_end = local_idx * PAGE_SIZE
+                    break
+            if chunk_size is not None:
+                prefill_end = min(prefill_end, (prefill_start + chunk_size) // PAGE_SIZE * PAGE_SIZE)
+            min_batch_q = int(os.environ.get("EXL3_BATCHED_PREFILL_MIN_Q", "32"))
+            if prefill_end - prefill_start < min_batch_q:
+                continue
+            if self.recurrent_cache is None and prefill_start % PAGE_SIZE == 0:
+                continue
+            # Disjoint physical page check: never batch two jobs that would write into the same uncached KV page
+            up0 = prefill_start // PAGE_SIZE
+            up1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+            job_pages = {seq.allocated_pages[idx].page_index for idx in range(up0, up1)}
+            if job_pages & seen_uncached_pages:
+                continue
+            seen_uncached_pages.update(job_pages)
+            ready.append([job, seq, prefill_start, prefill_end, prefill_start, 0])
+
+        if len(ready) < 2:
+            return set()
+
+        ready = ready[: self.max_batch_size]
+        handled = set()
+        self._bp_hits = getattr(self, "_bp_hits", 0) + 1
+        self._bp_jobs = getattr(self, "_bp_jobs", 0) + len(ready)
+
+        dm = self.draft_model
+        reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+        to_output = reads_norm or self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache"))
+        max_tokens_budget = chunk_size if chunk_size is not None else self.max_chunk_size
+        min_batch_q = int(os.environ.get("EXL3_BATCHED_PREFILL_MIN_Q", "32"))
+
+        def _emit_progress(it):
+            job = it[0]
+            if it[5]:
+                r = {
+                    "job": job,
+                    "stage": "prefill",
+                    "eos": False,
+                    "curr_progress": sum(sq.kv_position for sq in job.sequences),
+                    "max_progress": sum(len(sq.sequence_ids) - 1 for sq in job.sequences),
+                    "serial": job.serial_number,
+                }
+                if job.identifier is not None:
+                    r.update({"identifier": job.identifier})
+                results.append(r)
+
+        leftover = []
+        active = ready
+        while len(active) >= 2:
+            still_big = []
+            for it in active:
+                if it[3] - it[2] >= min_batch_q:
+                    still_big.append(it)
+                else:
+                    leftover.append(it)
+            active = still_big
+            if len(active) < 2:
+                break
+            K = len(active)
+            min_rem = min(it[3] - it[2] for it in active)
+            Q = min(min_rem, max_tokens_budget // K)
+            if Q < min_batch_q:
+                break
+            for it in active:
+                handled.add(it[0])
+
+            batch_ids = torch.cat([it[1].sequence_ids.torch_slice(it[2], it[2] + Q) for it in active], dim = 0)
+            max_pages = max(it[1].block_index_tensor.shape[1] for it in active)
+            bt = torch.zeros((K, max_pages), dtype = torch.int32)
+            for i, it in enumerate(active):
+                t = it[1].block_index_tensor
+                bt[i, : t.shape[1]].copy_(t[0])
+            cs = torch.tensor([it[2] for it in active], dtype = torch.int32)
+            rs = [it[0].recurrent_state.target for it in active] if self.target_recurrent else None
+
+            params = {
+                "attn_mode": "flash_attn",
+                "block_table": bt,
+                "cache": self.cache,
+                "cache_seqlens": cs,
+                "recurrent_states": rs,
+                "indexed_embeddings": [],
+            }
+            if self.prev_ids:
+                params["prev_ids"] = prev_ids([it[1] for it in active], [it[2] for it in active], self.prev_ids)
+            if dm:
+                params.update(dm.draft_verifier_params)
+            if to_output:
+                params["last_tokens_only"] = 1
+                self.model.forward(input_ids = batch_ids, params = params)
+            else:
+                self.model.prefill(input_ids = batch_ids, params = params)
+
+            exp_states = params.get("export_states")
+            next_active = []
+            for i, it in enumerate(active):
+                job, seq, cur_start, target_end, orig_start, prog = it
+                cur_end = cur_start + Q
+                if dm:
+                    p_i = {
+                        "block_table": seq.block_index_tensor,
+                        "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                        "export_states": [s[i : i + 1] for s in exp_states] if exp_states is not None else None,
+                    }
+                    job.update_draft_from_prefill(seq, batch_ids[i : i + 1], cur_start, cur_end, p_i)
+
+                seq.kv_position = cur_end
+                p0 = cur_start // PAGE_SIZE
+                p1 = cur_end // PAGE_SIZE
+                p2 = min(p1 + 1, len(seq.allocated_pages))
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    page.kv_position = min(max(cur_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
+                    page.prev_hash = None if local_idx == 0 else seq.allocated_pages[local_idx - 1].phash
+                    pf_a = max(local_idx * PAGE_SIZE, cur_start)
+                    pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, cur_end)
+                    pfp_a = pf_a - local_idx * PAGE_SIZE
+                    pfp_b = pf_b - local_idx * PAGE_SIZE
+                    if pfp_b > pfp_a:
+                        page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
+                    page.can_revert = False
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) and page.phash != seq.page_hashes[local_idx]:
+                        job.hash_completed_page(seq, local_idx)
+
+                prog += Q
+                if cur_end >= target_end:
+                    if seq.kv_position >= len(seq.sequence_ids) - 1:
+                        seq.prefill_complete = True
+                    if self.recurrent_cache is not None and seq.kv_position % PAGE_SIZE == 0 and seq.prefill_complete:
+                        job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+                    if prog:
+                        r = {
+                            "job": job,
+                            "stage": "prefill",
+                            "eos": False,
+                            "curr_progress": sum(sq.kv_position for sq in job.sequences),
+                            "max_progress": sum(len(sq.sequence_ids) - 1 for sq in job.sequences),
+                            "serial": job.serial_number,
+                        }
+                        if job.identifier is not None:
+                            r.update({"identifier": job.identifier})
+                        results.append(r)
+                else:
+                    it[2] = cur_end
+                    it[5] = prog
+                    next_active.append(it)
+            active = next_active
+
+        # Invariant: job.prefill() asserts seq.kv_position % PAGE_SIZE == 0.
+        # For any job we already touched (prog > 0) that stopped mid-page (cur_end < target_end
+        # and cur_end % PAGE_SIZE != 0), finish up to the next PAGE_SIZE boundary or target_end.
+        for it in leftover + active:
+            job, seq, cur_start, target_end, orig_start, prog = it
+            if prog > 0 and cur_start < target_end and (cur_start % PAGE_SIZE != 0):
+                next_boundary = ((cur_start // PAGE_SIZE) + 1) * PAGE_SIZE
+                cur_end = min(target_end, next_boundary)
+                Q = cur_end - cur_start
+                batch_ids = seq.sequence_ids.torch_slice(cur_start, cur_end)
+                params = {
+                    "attn_mode": "flash_attn",
+                    "block_table": seq.block_index_tensor,
+                    "cache": self.cache,
+                    "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                    "recurrent_states": [job.recurrent_state.target] if self.target_recurrent else None,
+                    "indexed_embeddings": [],
+                }
+                if self.prev_ids:
+                    params["prev_ids"] = prev_ids([seq], [cur_start], self.prev_ids)
+                if dm:
+                    params.update(dm.draft_verifier_params)
+                if to_output:
+                    params["last_tokens_only"] = 1
+                    self.model.forward(input_ids = batch_ids, params = params)
+                else:
+                    self.model.prefill(input_ids = batch_ids, params = params)
+                if dm:
+                    p_i = {
+                        "block_table": seq.block_index_tensor,
+                        "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                        "export_states": params.get("export_states"),
+                    }
+                    job.update_draft_from_prefill(seq, batch_ids, cur_start, cur_end, p_i)
+                seq.kv_position = cur_end
+                p0 = cur_start // PAGE_SIZE
+                p1 = cur_end // PAGE_SIZE
+                p2 = min(p1 + 1, len(seq.allocated_pages))
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    page.kv_position = min(max(cur_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
+                    page.prev_hash = None if local_idx == 0 else seq.allocated_pages[local_idx - 1].phash
+                    pf_a = max(local_idx * PAGE_SIZE, cur_start)
+                    pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, cur_end)
+                    pfp_a = pf_a - local_idx * PAGE_SIZE
+                    pfp_b = pf_b - local_idx * PAGE_SIZE
+                    if pfp_b > pfp_a:
+                        page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
+                    page.can_revert = False
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) and page.phash != seq.page_hashes[local_idx]:
+                        job.hash_completed_page(seq, local_idx)
+                it[2] = cur_end
+                it[5] = prog + Q
+                if cur_end >= target_end:
+                    if seq.kv_position >= len(seq.sequence_ids) - 1:
+                        seq.prefill_complete = True
+                    if self.recurrent_cache is not None and seq.kv_position % PAGE_SIZE == 0 and seq.prefill_complete:
+                        job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            _emit_progress(it)
+
+        return handled
 
     def iterate_start_jobs(self, results: list):
         """

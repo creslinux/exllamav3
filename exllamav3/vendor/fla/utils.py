@@ -55,20 +55,27 @@ class DeviceAutotune(triton.KernelInterface):
         self.keys = kwargs.get("key")
         self._kwargs = kwargs
         self._tuners = {}
+        self._single_tuner = None
+        self._single_dev = torch.cuda.device_count() == 1 if torch.cuda.is_available() else False
 
     def _tuner(self, args, kwargs):
+        if self._single_dev and self._single_tuner is not None:
+            return self._single_tuner
         idx = None
-        for a in args:
-            if isinstance(a, torch.Tensor):
-                idx = a.device.index
-                break
-        if idx is None:
-            for a in kwargs.values():
+        if self._single_dev:
+            idx = 0
+        else:
+            for a in args:
                 if isinstance(a, torch.Tensor):
                     idx = a.device.index
                     break
-        if idx is None:
-            idx = torch.cuda.current_device()
+            if idx is None:
+                for a in kwargs.values():
+                    if isinstance(a, torch.Tensor):
+                        idx = a.device.index
+                        break
+            if idx is None:
+                idx = torch.cuda.current_device()
         kind = device_kind(idx)
         tuner = self._tuners.get(kind.key)
         if tuner is None:
@@ -76,10 +83,13 @@ class DeviceAutotune(triton.KernelInterface):
             if callable(kw["configs"]):
                 kw = {**kw, "configs": kw["configs"](kind)}
             tuner = self._tuners[kind.key] = triton.autotune(**kw)(self.fn)
+        if self._single_dev:
+            self._single_tuner = tuner
         return tuner
 
     def run(self, *args, **kwargs):
-        return self._tuner(args, kwargs).run(*args, **kwargs)
+        tuner = self._single_tuner if self._single_tuner is not None else self._tuner(args, kwargs)
+        return tuner.run(*args, **kwargs)
 
 
 def autotune(**kwargs):

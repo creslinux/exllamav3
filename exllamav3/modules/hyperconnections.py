@@ -460,7 +460,7 @@ class GatedResidual(Module):
 
     FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled C++ path is cheaper
     DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
-    TRITON_MIN_R = 128          # Triton prefill fast path threshold; below this, C++ hc_mix_tiled avoids launch overhead
+    TRITON_MIN_R = 1024          # Triton prefill fast path threshold; below this, C++ hc_mix_tiled avoids launch overhead
     _tiled_ws_cache: dict = {}
 
     def __init__(

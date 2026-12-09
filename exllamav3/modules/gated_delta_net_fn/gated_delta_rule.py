@@ -113,7 +113,7 @@ def _chunked_scan(fn, q, k, v, g, beta, state, save_state):
         o, state = fn(q[:, t0:t1], k[:, t0:t1], v[:, t0:t1], g = g[:, t0:t1], beta = beta[:, t0:t1],
                       initial_state = state, output_final_state = True, use_qk_l2norm_in_kernel = True)
         if out is None:
-            out = torch.empty((1, T) + o.shape[2:], dtype = o.dtype, device = o.device)
+            out = torch.empty((q.shape[0], T) + o.shape[2:], dtype = o.dtype, device = o.device)
         out[:, t0:t1] = o
     return out, state if save_state else None
 
@@ -165,19 +165,22 @@ def gated_delta_rule_fn(
             v = v.view(bsz, seqlen, -1, v_head_dim)
 
             rows_out, rows_in = chunked_rows()
-            core_attn_out = []
-            for i, (so, si) in enumerate(zip(rows_out, rows_in)):
-                # .float(): the chunk kernels take and return fp32; an fp16 pool is converted on the way in and
-                # by the copy_ on the way out
+            if bsz == 1:
+                so, si = rows_out[0], rows_in[0]
                 state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-                core_attn, new_state = _chunked_scan(
-                    chunk_kda, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                    state, save_state,
-                )
+                out_cat, new_state = _chunked_scan(chunk_kda, q, k, v, g, beta, state, save_state)
                 if save_state and state is not None:
                     recurrent_state[so, 0].copy_(new_state.squeeze(0))
-                core_attn_out.append(core_attn)
-            out_cat = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+            else:
+                if recurrent_state is not None:
+                    idx_in = torch.tensor(rows_in, dtype = torch.long, device = mixed_qkv.device)
+                    state = recurrent_state.index_select(0, idx_in)[:, 0].float()
+                else:
+                    state = None
+                out_cat, new_state = _chunked_scan(chunk_kda, q, k, v, g, beta, state, save_state)
+                if save_state and state is not None:
+                    for i, so in enumerate(rows_out):
+                        recurrent_state[so, 0].copy_(new_state[i])
             return out_cat if out_cat.dtype == torch.bfloat16 else out_cat.to(torch.bfloat16)
 
         core_attn_out = torch.empty(
@@ -216,20 +219,28 @@ def gated_delta_rule_fn(
         k = k.view(bsz, seqlen, -1, k_head_dim)
         v = v.view(bsz, seqlen, -1, v_head_dim)
 
-        # (Grouped attn supported in fla-core now)
+        # (Grouped attn supported in fla-core now; batched B > 1 supported natively)
         rows_out, rows_in = chunked_rows()
-        core_attn_out = []
-        for i, (so, si) in enumerate(zip(rows_out, rows_in)):
+        if bsz == 1:
+            so, si = rows_out[0], rows_in[0]
             state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-            core_attn, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q[i:i + 1], k[i:i + 1], v[i:i + 1], g[i:i + 1], beta[i:i + 1],
-                state, save_state,
+            core_attn_out, new_state = _chunked_scan(
+                chunk_gated_delta_rule, q, k, v, g, beta, state, save_state,
             )
             if save_state and state is not None:
                 recurrent_state[so, 0].copy_(new_state.squeeze(0))
-            core_attn_out.append(core_attn)
-
-        core_attn_out = core_attn_out[0] if len(core_attn_out) == 1 else torch.cat(core_attn_out, dim = 0)
+        else:
+            if recurrent_state is not None:
+                idx_in = torch.tensor(rows_in, dtype = torch.long, device = mixed_qkv.device)
+                state = recurrent_state.index_select(0, idx_in)[:, 0].float()
+            else:
+                state = None
+            core_attn_out, new_state = _chunked_scan(
+                chunk_gated_delta_rule, q, k, v, g, beta, state, save_state,
+            )
+            if save_state and state is not None:
+                for i, so in enumerate(rows_out):
+                    recurrent_state[so, 0].copy_(new_state[i])
 
     # Fused recurrent rule
     else:
