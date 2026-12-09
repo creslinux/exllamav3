@@ -208,22 +208,23 @@ class DecodeGraphRunner:
             slot.static_x.copy_(h_pre)
 
             slot.static_cs_cpu.copy_(cs_cpu)
-            slot.static_cs_gpu.copy_(slot.static_cs_cpu, non_blocking = True)
-            pos = params.get("positions")
-            if pos is not None:
-                pos_cpu = pos if pos.device.type == "cpu" else pos.cpu()
-                slot.static_pos_gpu.copy_(pos_cpu, non_blocking = True)
+            cs_dev = get_for_device(params, "cache_seqlens", dev)
+            slot.static_cs_gpu.copy_(cs_dev)
+            pos_dev = get_for_device(params, "positions", dev, None)
+            if pos_dev is not None:
+                slot.static_pos_gpu.copy_(pos_dev)
             else:
-                slot.static_pos_gpu.copy_(slot.static_cs_cpu, non_blocking = True)
+                slot.static_pos_gpu.copy_(cs_dev)
 
-            slot.static_bt[:, : bt.shape[1]].copy_(bt, non_blocking = True)
-            if bt.shape[1] < bt_bucket:
-                slot.static_bt[:, bt.shape[1] :].zero_()
+            bt_dev = get_for_device(params, "block_table", dev)
+            slot.static_bt[:, : bt_dev.shape[1]].copy_(bt_dev)
+            if bt_dev.shape[1] < bt_bucket:
+                slot.static_bt[:, bt_dev.shape[1] :].zero_()
 
             if has_rslots:
-                slot.static_rslots_gpu.copy_(params["recurrent_slots"], non_blocking = True)
+                slot.static_rslots_gpu.copy_(get_for_device(params, "recurrent_slots", dev))
             if has_rscan:
-                slot.static_rslots_scan_gpu.copy_(params["recurrent_slots_scan"], non_blocking = True)
+                slot.static_rslots_scan_gpu.copy_(get_for_device(params, "recurrent_slots_scan", dev))
 
             slot.graph.replay()
             if slot.export_states:

@@ -804,22 +804,15 @@ class GatedResidual(Module):
                     proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(None, cache_tables = True)
                     S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
                     Rpad = -(-R // 64) * 64
-                    wkey = (g_tensor_cache.gen, dev, R, H, Dh, Mpad, self.rank, S, self.use_combine)
-                    bufs = self._tiled_ws_cache.get(wkey)
-                    if bufs is None:
-                        if len(self._tiled_ws_cache) > 64:
-                            self._tiled_ws_cache.clear()
-                        bufs = (
-                            torch.empty((R, H), dtype = torch.float, device = dev) if self.use_combine else None,
-                            torch.empty((R, Dh), dtype = torch.half, device = dev),
-                            torch.empty((S, Rpad, Mpad), dtype = torch.float, device = dev),
-                            torch.empty((S, Rpad), dtype = torch.float, device = dev),
-                            torch.empty((R, H), dtype = torch.float, device = dev),
-                            torch.empty((2, R, self.rank), dtype = torch.int8, device = dev),
-                            torch.empty((R, self.rank // 64), dtype = torch.float, device = dev),
-                        )
-                        self._tiled_ws_cache[wkey] = bufs
-                    post, mixed, b0, b1, b2, b3, b4 = bufs
+                    # Use g_tensor_cache.get_bucketed (never evicted/freed) so captured CUDA graphs
+                    # never hold dangling workspace pointers across dynamic batch sizes.
+                    post = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_t_post").view(R, H) if self.use_combine else None
+                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_t_mixed").view(R, Dh)
+                    b0 = g_tensor_cache.get_bucketed(dev, S * Rpad * Mpad, torch.float, "gr_t_b0").view(S, Rpad, Mpad)
+                    b1 = g_tensor_cache.get_bucketed(dev, S * Rpad, torch.float, "gr_t_b1").view(S, Rpad)
+                    b2 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_t_b2").view(R, H)
+                    b3 = g_tensor_cache.get_bucketed(dev, 2 * R * self.rank, torch.int8, "gr_t_b3").view(2, R, self.rank)
+                    b4 = g_tensor_cache.get_bucketed(dev, R * (self.rank // 64), torch.float, "gr_t_b4").view(R, self.rank // 64)
                     ext.gr_mix_tiled(
                         s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
                         b0, b1, b2, b3, b4, post, mixed,
