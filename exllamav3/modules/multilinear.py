@@ -129,6 +129,12 @@ class SlicedMultiLinear:
             o = outputs[t]
             assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
             ptrs.append(o.data_ptr() + n0 * o.element_size())
+        if torch.cuda.is_current_stream_capturing():
+            cpu = torch.tensor(ptrs, dtype = torch.long, pin_memory = True)
+            if not hasattr(self, "_captured_ptr_bufs"):
+                self._captured_ptr_bufs = []
+            self._captured_ptr_bufs.append(cpu)
+            return cpu.to(self.device, non_blocking = True)
         return torch.tensor(ptrs, dtype = torch.long, device = self.device)
 
     def q_cb(self):

@@ -1223,6 +1223,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
+            (params.get("_allow_bc_attn_capture", False) or (not params.get("_skip_bc_attn", False) and not torch.cuda.is_current_stream_capturing())) and
             _bc_slot_ok(bsz, seqlen)
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
@@ -1298,7 +1299,9 @@ class Attention(Module):
             # QSA dense regime: the past is bounded by the sparse threshold, which lets the
             # quantized-cache prefill dequantize the window instead of the job's pages and size
             # its fixed staging scratch to that bound instead of the pool
-            max_kv_len = int(qsa_seqlens_cpu.max().item()) if qsa_seqlens_cpu is not None else None
+            max_kv_len = params.get("_graph_max_kv_len")
+            if max_kv_len is None:
+                max_kv_len = int(qsa_seqlens_cpu.max().item()) if qsa_seqlens_cpu is not None else None
             if self.qsa_indexer is not None:
                 staging_pages = -(-(self.qsa_indexer.sparse_threshold() + seqlen) // PAGE_SIZE)
             # Otherwise take the bound from the host copy of cache_seqlens when the caller has one

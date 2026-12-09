@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import logging
+import os
+import torch
+
+from ..constants import PAGE_SIZE
+from ..util.tensor import get_for_device
+
+logger = logging.getLogger("exllamav3")
+
+_EXL3_INNER_GRAPHS_OFF = os.environ.get("EXL3_GRAPHS", "1") == "0"
+_DECODE_GRAPH_ENABLE = (os.environ.get("EXL3_DECODE_GRAPH", "1") != "0") and _EXL3_INNER_GRAPHS_OFF
+_BT_WIDTH_BUCKETS = (16, 32, 64)
+_SEQ_BUCKETS = (256, 1024, 2048, 4096, 8192, 16384)
+_MAX_GRAPH_BSZ = 64
+_MAX_CACHED_GRAPHS = 64
+
+
+def _pick_bt_bucket(num_pages: int) -> int | None:
+    for b in _BT_WIDTH_BUCKETS:
+        if num_pages <= b:
+            return b
+    return None
+
+
+def _pick_seq_bucket(max_seq: int, bt_bucket: int, qsa_thr: int | None, qsa_sparse: bool) -> int:
+    hi = bt_bucket * PAGE_SIZE - 1
+    if not qsa_sparse and qsa_thr is not None:
+        hi = min(hi, qsa_thr - 1)
+    for b in _SEQ_BUCKETS:
+        if max_seq + 1 <= b:
+            return min(b - 1, hi)
+    return hi
+
+
+def _clone_export_states(es):
+    if isinstance(es, dict):
+        return {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in es.items()}
+    if isinstance(es, list):
+        return [v.clone() if isinstance(v, torch.Tensor) else v for v in es]
+    return es
+
+
+class _GraphSlot:
+    __slots__ = (
+        "graph",
+        "static_x",
+        "static_bt",
+        "static_cs_cpu",
+        "static_cs_gpu",
+        "static_pos_gpu",
+        "static_rslots_gpu",
+        "static_rslots_scan_gpu",
+        "graph_out",
+        "export_states",
+    )
+
+    def __init__(self):
+        self.graph = None
+        self.static_x = None
+        self.static_bt = None
+        self.static_cs_cpu = None
+        self.static_cs_gpu = None
+        self.static_pos_gpu = None
+        self.static_rslots_gpu = None
+        self.static_rslots_scan_gpu = None
+        self.graph_out = None
+        self.export_states = None
+
+
+class DecodeGraphRunner:
+    """Whole-model CUDA Graph runner for single-GPU paged q_len==1 decode."""
+
+    def __init__(self, model):
+        self.model = model
+        self.enabled = _DECODE_GRAPH_ENABLE
+        self._device: torch.device | None = None
+        self._checked_model = False
+        self._eligible_model = False
+        self._start_idx: int = 1
+        self._qsa_threshold: int | None = None
+        self._pool = None
+        self._stream: torch.cuda.Stream | None = None
+        self._warmed_keys: set = set()
+        self._failed_keys: dict = {}
+        self._slots: dict[tuple, _GraphSlot] = {}
+
+    def clear(self):
+        self._slots.clear()
+        self._warmed_keys.clear()
+        self._failed_keys.clear()
+        self._pool = None
+        self._stream = None
+        self._checked_model = False
+        self._eligible_model = False
+        self._start_idx = 1
+        self._qsa_threshold = None
+
+    def _inspect_model(self):
+        self._checked_model = True
+        if not self.enabled or not torch.cuda.is_available():
+            self._eligible_model = False
+            return
+        mods = self.model.modules
+        if len(mods) < 4:
+            self._eligible_model = False
+            return
+        devs = {m.device for m in mods if getattr(m, "device", None) is not None and m.device.type == "cuda"}
+        if len(devs) != 1:
+            self._eligible_model = False
+            return
+        self._device = next(iter(devs))
+
+        from ..modules.ngram_embedding import NGramEmbedding
+        start_idx = 1
+        qsa_thr = None
+        for idx, m in enumerate(mods):
+            has_ngram = isinstance(m, NGramEmbedding) or isinstance(getattr(m, "ple_embedding", None), NGramEmbedding)
+            if has_ngram:
+                start_idx = max(start_idx, idx + 1)
+            attn = getattr(m, "attn", None)
+            qsa = getattr(attn, "qsa_indexer", None) if attn is not None else None
+            if qsa is not None and qsa_thr is None:
+                qsa_thr = qsa.sparse_threshold()
+
+        if start_idx >= len(mods) - 2:
+            self._eligible_model = False
+            return
+
+        self._start_idx = start_idx
+        self._qsa_threshold = qsa_thr
+        self._eligible_model = True
+
+    def _can_graph(self, x: torch.Tensor, params: dict) -> bool:
+        if not self._checked_model:
+            self._inspect_model()
+        if not self._eligible_model:
+            return False
+        if x.dim() != 2 or x.shape[1] != 1 or x.shape[0] > _MAX_GRAPH_BSZ:
+            return False
+        if params.get("attn_mode", "flash_attn") != "flash_attn":
+            return False
+        if "block_table" not in params or "cache_seqlens" not in params or "cache" not in params:
+            return False
+        for bad in (
+            "batch_shape",
+            "past_len",
+            "embeddings",
+            "export_state_layers",
+            "position_ids",
+            "lora",
+            "non_causal_spans",
+            "capture",
+            "capture_sens",
+        ):
+            if params.get(bad) is not None:
+                return False
+        if params.get("recurrent_history", False):
+            return False
+        return True
+
+    def _run_prefix(self, x: torch.Tensor, params: dict) -> torch.Tensor:
+        from ..modules.hyperconnections import hc_flush
+        h = x
+        for m in self.model.modules[: self._start_idx]:
+            h = m.forward(h, params)
+        hc_flush(params)
+        params.pop("gr_weighted", None)
+        return h
+
+    def try_forward(self, x: torch.Tensor, params: dict) -> torch.Tensor | None:
+        if not self._can_graph(x, params):
+            return None
+
+        bsz = x.shape[0]
+        bt = params["block_table"]
+        bt_bucket = _pick_bt_bucket(bt.shape[1])
+        if bt_bucket is None:
+            return None
+
+        cs = params["cache_seqlens"]
+        cs_cpu = cs if cs.device.type == "cpu" else cs.cpu()
+        max_seq = int(cs_cpu.max().item()) if cs_cpu.numel() else 0
+        qsa_sparse = bool(self._qsa_threshold is not None and (max_seq + 1) > self._qsa_threshold)
+        has_rs = bool(params.get("recurrent_states"))
+        has_rslots = params.get("recurrent_slots") is not None
+        has_rscan = params.get("recurrent_slots_scan") is not None
+        exp_norm = params.get("export_state_norm_keys")
+        exp_key = tuple(sorted(exp_norm)) if exp_norm else None
+        cache = params["cache"]
+
+        if qsa_sparse and bsz == 1:
+            return None
+        key = (id(cache), bsz, bt_bucket, qsa_sparse, has_rs, has_rslots, has_rscan, exp_key)
+        if self._failed_keys.get(key, 0) >= 2:
+            return None
+
+        if key not in self._warmed_keys:
+            self._warmed_keys.add(key)
+            return None
+
+        dev = self._device
+        slot = self._slots.get(key)
+
+        if slot is not None:
+            h_pre = self._run_prefix(x, params)
+            slot.static_x.copy_(h_pre)
+
+            slot.static_cs_cpu.copy_(cs_cpu)
+            slot.static_cs_gpu.copy_(slot.static_cs_cpu, non_blocking = True)
+            pos = params.get("positions")
+            if pos is not None:
+                pos_cpu = pos if pos.device.type == "cpu" else pos.cpu()
+                slot.static_pos_gpu.copy_(pos_cpu, non_blocking = True)
+            else:
+                slot.static_pos_gpu.copy_(slot.static_cs_cpu, non_blocking = True)
+
+            slot.static_bt[:, : bt.shape[1]].copy_(bt, non_blocking = True)
+            if bt.shape[1] < bt_bucket:
+                slot.static_bt[:, bt.shape[1] :].zero_()
+
+            if has_rslots:
+                slot.static_rslots_gpu.copy_(params["recurrent_slots"], non_blocking = True)
+            if has_rscan:
+                slot.static_rslots_scan_gpu.copy_(params["recurrent_slots_scan"], non_blocking = True)
+
+            slot.graph.replay()
+            if slot.export_states:
+                params["export_states"] = _clone_export_states(slot.export_states)
+            return slot.graph_out.clone()
+
+        if len(self._slots) >= _MAX_CACHED_GRAPHS:
+            return None
+
+        if self._pool is None:
+            self._pool = torch.cuda.graph_pool_handle()
+        if self._stream is None:
+            self._stream = torch.cuda.Stream(device = dev)
+
+        h_pre = self._run_prefix(x, params)
+
+        slot = _GraphSlot()
+        slot.static_x = h_pre.detach().clone()
+        slot.static_bt = torch.zeros((bsz, bt_bucket), dtype = torch.int32, device = dev)
+        slot.static_bt[:, : bt.shape[1]].copy_(bt)
+        slot.static_cs_cpu = torch.empty((bsz,), dtype = torch.int32, pin_memory = True)
+        slot.static_cs_cpu.copy_(cs_cpu)
+        slot.static_cs_gpu = slot.static_cs_cpu.to(dev)
+        pos = params.get("positions")
+        if pos is not None:
+            pos_cpu = pos if pos.device.type == "cpu" else pos.cpu()
+            slot.static_pos_gpu = pos_cpu.to(dev)
+        else:
+            slot.static_pos_gpu = slot.static_cs_cpu.to(dev)
+        if has_rslots:
+            slot.static_rslots_gpu = params["recurrent_slots"].to(dev).clone()
+        if has_rscan:
+            slot.static_rslots_scan_gpu = params["recurrent_slots_scan"].to(dev).clone()
+
+        p_cap = {
+            "attn_mode": "flash_attn",
+            "cache": cache,
+            "block_table": slot.static_bt,
+            "cache_seqlens": slot.static_cs_cpu,
+            "positions": slot.static_pos_gpu,
+            "host_seqlens": slot.static_cs_cpu,
+            "position": params.get("position", 0),
+            "_allow_bc_attn_capture": True,
+        }
+        if has_rs:
+            p_cap["recurrent_states"] = params["recurrent_states"]
+        if has_rslots:
+            p_cap["recurrent_slots"] = slot.static_rslots_gpu
+        if has_rscan:
+            p_cap["recurrent_slots_scan"] = slot.static_rslots_scan_gpu
+        if exp_norm:
+            p_cap["export_state_norm_keys"] = exp_norm
+
+        pass
+
+        # Seed dev_cache using util.tensor.get_for_device exact (id(tensor), device) -> (src, dst)
+        # format so get_for_device(p_cap, "cache_seqlens", dev) returns our persistent static_cs_gpu
+        # instead of allocating a temporary GPU copy that gets freed after capture.
+        dev_cache = p_cap.setdefault("dev_cache", {})
+        dev_cache[(id(slot.static_cs_cpu), dev)] = (slot.static_cs_cpu, slot.static_cs_gpu)
+        dev_cache[(id(slot.static_cs_cpu), torch.device("cpu"))] = (slot.static_cs_cpu, slot.static_cs_cpu)
+        dev_cache[(id(slot.static_cs_cpu), "cpu")] = (slot.static_cs_cpu, slot.static_cs_cpu)
+        assert get_for_device(p_cap, "cache_seqlens", dev).data_ptr() == slot.static_cs_gpu.data_ptr()
+        assert get_for_device(p_cap, "cache_seqlens", "cpu").data_ptr() == slot.static_cs_cpu.data_ptr()
+        assert get_for_device(p_cap, "positions", dev).data_ptr() == slot.static_pos_gpu.data_ptr()
+        assert get_for_device(p_cap, "block_table", dev).data_ptr() == slot.static_bt.data_ptr()
+
+        try:
+            self._stream.wait_stream(torch.cuda.current_stream(dev))
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool = self._pool, stream = self._stream):
+                p_run = dict(p_cap)
+                p_run.pop("hc_pending", None)
+                p_run.pop("gr_weighted", None)
+                h = slot.static_x
+                for m in self.model.modules[self._start_idx :]:
+                    h = m.forward(h, p_run)
+                slot.graph_out = h
+                slot.export_states = p_run.get("export_states")
+            torch.cuda.current_stream(dev).wait_stream(self._stream)
+            slot.graph = g
+            self._slots[key] = slot
+            slot.graph.replay()
+            if slot.export_states:
+                params["export_states"] = _clone_export_states(slot.export_states)
+            return slot.graph_out.clone()
+        except Exception as exc:
+            self._failed_keys[key] = self._failed_keys.get(key, 0) + 1
+            logger.debug("DecodeGraphRunner capture failed for %s: %s", key, exc)
+            h = h_pre
+            for m in self.model.modules[self._start_idx :]:
+                h = m.forward(h, params)
+            return h

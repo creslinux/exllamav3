@@ -8,6 +8,7 @@ from ..util import parse_int_list
 from ..util.memory import free_mem
 from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
+from .decode_graph import DecodeGraphRunner
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
 
@@ -34,6 +35,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         # Set by a Generator running prefill across the split (PrefillPipeline); a direct forward or
         # prefill waits for what it has issued
         self.pipeline = None
+        self._decode_graph = DecodeGraphRunner(self)
 
         # Index of last layer that affects KV cache, used during prefill
         self.last_kv_module_idx = None
@@ -482,12 +484,16 @@ class Model(Model_TPMixin, Model_LSMixin):
         else:
             for m in self._get_prefetch_layers:
                 m.prefetch(x, params)
-            y = self.forward_ls(x, params)
+            y = self._decode_graph.try_forward(x, params)
+            if y is None:
+                y = self.forward_ls(x, params)
             advance_recurrent_states(input_ids, params, self)
             return y
 
 
     def unload(self):
+        if getattr(self, "_decode_graph", None) is not None:
+            self._decode_graph.clear()
         if self.pipeline is not None:
             self.pipeline.flush()
         for module in self.modules:
