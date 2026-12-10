@@ -56,6 +56,7 @@ class _GraphSlot:
         "static_pos_gpu",
         "static_rslots_gpu",
         "static_rslots_scan_gpu",
+        "static_rslots_scan_in_gpu",
         "graph_out",
         "export_states",
     )
@@ -69,6 +70,7 @@ class _GraphSlot:
         self.static_pos_gpu = None
         self.static_rslots_gpu = None
         self.static_rslots_scan_gpu = None
+        self.static_rslots_scan_in_gpu = None
         self.graph_out = None
         self.export_states = None
 
@@ -147,10 +149,14 @@ class DecodeGraphRunner:
         if x.dim() != 2:
             return False
         bsz_c, qlen_c = x.shape[0], x.shape[1]
-        if qlen_c == 1:
+        rec_hist_c = bool(params.get("recurrent_history", False))
+        if qlen_c == 1 and not rec_hist_c:
             if bsz_c > _MAX_GRAPH_BSZ:
                 return False
-        elif _PREFILL_GRAPH_ENABLE and qlen_c in _PREFILL_QLENS and bsz_c <= _MAX_PREFILL_GRAPH_BSZ:
+        elif rec_hist_c and 2 <= qlen_c <= 4 and params.get("recurrent_spec_step") is None:
+            if bsz_c > _MAX_GRAPH_BSZ or os.environ.get("EXL3_MTP_GRAPH", "1") == "0":
+                return False
+        elif not rec_hist_c and _PREFILL_GRAPH_ENABLE and qlen_c in _PREFILL_QLENS and bsz_c <= _MAX_PREFILL_GRAPH_BSZ:
             pass
         else:
             return False
@@ -172,7 +178,7 @@ class DecodeGraphRunner:
         ):
             if params.get(bad) is not None:
                 return False
-        if params.get("recurrent_history", False):
+        if params.get("recurrent_spec_step") is not None:
             return False
         return True
 
@@ -199,9 +205,11 @@ class DecodeGraphRunner:
         cs_cpu = cs if cs.device.type == "cpu" else cs.cpu()
         max_seq = int(cs_cpu.max().item()) if cs_cpu.numel() else 0
         qsa_sparse = bool(self._qsa_threshold is not None and (max_seq + qlen) > self._qsa_threshold)
+        rec_hist = bool(params.get("recurrent_history", False))
         has_rs = bool(params.get("recurrent_states"))
         has_rslots = params.get("recurrent_slots") is not None
         has_rscan = params.get("recurrent_slots_scan") is not None
+        has_rscan_in = params.get("recurrent_slots_scan_in") is not None
         exp_norm = params.get("export_state_norm_keys")
         exp_key = tuple(sorted(exp_norm)) if exp_norm else None
         lto = params.get("last_tokens_only")
@@ -211,12 +219,14 @@ class DecodeGraphRunner:
             return None
         seq_bucket = None
         sparse_pos = None
-        if qlen > 1:
+        if qsa_sparse and qlen <= 4 and (bsz == 1 or bsz * qlen > 128):
+            return None
+        if qlen > 4:
             if qsa_sparse:
                 sparse_pos = tuple(int(v) for v in cs_cpu.tolist())
             else:
                 seq_bucket = _pick_seq_bucket(max_seq + qlen, bt_bucket, self._qsa_threshold, False)
-        key = (id(cache), bsz, qlen, bt_bucket, qsa_sparse, seq_bucket, sparse_pos, has_rs, has_rslots, has_rscan, exp_key, lto, prefill_only)
+        key = (id(cache), bsz, qlen, bt_bucket, qsa_sparse, seq_bucket, sparse_pos, rec_hist, has_rs, has_rslots, has_rscan, has_rscan_in, exp_key, lto, prefill_only)
         if self._failed_keys.get(key, 0) >= 2:
             return None
 
@@ -257,14 +267,22 @@ class DecodeGraphRunner:
                 slot.static_rslots_gpu.copy_(get_for_device(params, "recurrent_slots", dev))
             if has_rscan:
                 slot.static_rslots_scan_gpu.copy_(get_for_device(params, "recurrent_slots_scan", dev))
+            if has_rscan_in:
+                slot.static_rslots_scan_in_gpu.copy_(get_for_device(params, "recurrent_slots_scan_in", dev))
+            if rec_hist and has_rs:
+                rsg = params["recurrent_states"]
+                rc = rsg[0].cache
+                for l in rc.recurrent_layers.values():
+                    if hasattr(l, "spec_shape"):
+                        l.spec_shape = (bsz, qlen, 1)
 
             slot.graph.replay()
             if slot.export_states:
                 params["export_states"] = _clone_export_states(slot.export_states)
             return slot.graph_out if prefill_only else slot.graph_out.clone()
 
-        if qlen > 1:
-            pf_keys = [k for k in self._slots if k[2] > 1]
+        if qlen > 4:
+            pf_keys = [k for k in self._slots if k[2] > 4]
             while len(pf_keys) >= int(os.environ.get("EXL3_MAX_PREFILL_GRAPHS", "32")):
                 self._slots.pop(pf_keys.pop(0), None)
                 self._stat_evicts += 1
@@ -296,6 +314,8 @@ class DecodeGraphRunner:
             slot.static_rslots_gpu = params["recurrent_slots"].to(dev).clone()
         if has_rscan:
             slot.static_rslots_scan_gpu = params["recurrent_slots_scan"].to(dev).clone()
+        if has_rscan_in:
+            slot.static_rslots_scan_in_gpu = params["recurrent_slots_scan_in"].to(dev).clone()
 
         p_cap = {
             "attn_mode": "flash_attn",
@@ -313,6 +333,10 @@ class DecodeGraphRunner:
             p_cap["recurrent_slots"] = slot.static_rslots_gpu
         if has_rscan:
             p_cap["recurrent_slots_scan"] = slot.static_rslots_scan_gpu
+        if has_rscan_in:
+            p_cap["recurrent_slots_scan_in"] = slot.static_rslots_scan_in_gpu
+        if rec_hist:
+            p_cap["recurrent_history"] = True
         if exp_norm:
             p_cap["export_state_norm_keys"] = exp_norm
         if lto is not None:
