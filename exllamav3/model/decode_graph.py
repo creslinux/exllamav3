@@ -13,8 +13,8 @@ logger = logging.getLogger("exllamav3")
 _EXL3_INNER_GRAPHS_OFF = os.environ.get("EXL3_GRAPHS", "1") == "0"
 _DECODE_GRAPH_ENABLE = (os.environ.get("EXL3_DECODE_GRAPH", "1") != "0") and _EXL3_INNER_GRAPHS_OFF
 _PREFILL_GRAPH_ENABLE = (os.environ.get("EXL3_PREFILL_GRAPH", "1") != "0") and _DECODE_GRAPH_ENABLE
-_PREFILL_QLENS = (64, 128, 256)
-_MAX_PREFILL_GRAPH_BSZ = 4
+_PREFILL_QLENS = (32, 64, 128, 256)
+_MAX_PREFILL_GRAPH_BSZ = int(os.environ.get("EXL3_MAX_PREFILL_GRAPH_BSZ", "8"))
 _BT_WIDTH_BUCKETS = (64, 256)
 _SEQ_BUCKETS = (256, 1024, 2048, 4096, 8192, 16384, 65536)
 _MAX_GRAPH_BSZ = 64
@@ -156,7 +156,7 @@ class DecodeGraphRunner:
         elif rec_hist_c and 2 <= qlen_c <= 4 and params.get("recurrent_spec_step") is None:
             if bsz_c > _MAX_GRAPH_BSZ or os.environ.get("EXL3_MTP_GRAPH", "1") == "0":
                 return False
-        elif not rec_hist_c and _PREFILL_GRAPH_ENABLE and qlen_c in _PREFILL_QLENS and bsz_c <= _MAX_PREFILL_GRAPH_BSZ:
+        elif not rec_hist_c and _PREFILL_GRAPH_ENABLE and qlen_c in _PREFILL_QLENS and bsz_c <= _MAX_PREFILL_GRAPH_BSZ and bsz_c * qlen_c <= 2048:
             pass
         else:
             return False
@@ -223,6 +223,8 @@ class DecodeGraphRunner:
             return None
         if qlen > 4:
             if qsa_sparse:
+                if bsz > 4:
+                    return None
                 sparse_pos = tuple(int(v) for v in cs_cpu.tolist())
             else:
                 seq_bucket = _pick_seq_bucket(max_seq + qlen, bt_bucket, self._qsa_threshold, False)

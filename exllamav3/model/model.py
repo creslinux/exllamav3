@@ -397,7 +397,7 @@ class Model(Model_TPMixin, Model_LSMixin):
         if input_ids.dim() != 2:
             return False
         bsz, qlen = input_ids.shape[0], input_ids.shape[1]
-        if bsz > 4 or qlen <= 64 or qlen in (64, 128, 256):
+        if bsz > 8 or qlen <= 32 or (qlen in (32, 64, 128, 256) and bsz * qlen <= 2048):
             return False
         if not getattr(self, "_decode_graph", None) or not self._decode_graph._eligible_model or not self._decode_graph._checked_model:
             return False
@@ -425,12 +425,15 @@ class Model(Model_TPMixin, Model_LSMixin):
         out = None
         while t0 < qlen:
             rem = qlen - t0
-            if rem >= 256:
+            bsz = input_ids.shape[0]
+            if rem >= 256 and bsz * 256 <= 2048:
                 dt = 256
-            elif rem >= 128:
+            elif rem >= 128 and bsz * 128 <= 2048:
                 dt = 128
-            elif rem >= 64:
+            elif rem >= 64 and bsz * 64 <= 2048:
                 dt = 64
+            elif rem >= 32 and bsz * 32 <= 2048:
+                dt = 32
             else:
                 dt = rem
             t1 = t0 + dt
