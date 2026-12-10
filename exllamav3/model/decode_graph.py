@@ -12,6 +12,9 @@ logger = logging.getLogger("exllamav3")
 
 _EXL3_INNER_GRAPHS_OFF = os.environ.get("EXL3_GRAPHS", "1") == "0"
 _DECODE_GRAPH_ENABLE = (os.environ.get("EXL3_DECODE_GRAPH", "1") != "0") and _EXL3_INNER_GRAPHS_OFF
+_PREFILL_GRAPH_ENABLE = (os.environ.get("EXL3_PREFILL_GRAPH", "1") != "0") and _DECODE_GRAPH_ENABLE
+_PREFILL_QLENS = (64, 128, 256)
+_MAX_PREFILL_GRAPH_BSZ = 4
 _BT_WIDTH_BUCKETS = (64, 256)
 _SEQ_BUCKETS = (256, 1024, 2048, 4096, 8192, 16384, 65536)
 _MAX_GRAPH_BSZ = 64
@@ -141,7 +144,16 @@ class DecodeGraphRunner:
             self._inspect_model()
         if not self._eligible_model:
             return False
-        if x.dim() != 2 or x.shape[1] != 1 or x.shape[0] > _MAX_GRAPH_BSZ:
+        if x.dim() != 2:
+            return False
+        bsz_c, qlen_c = x.shape[0], x.shape[1]
+        if qlen_c == 1:
+            if bsz_c > _MAX_GRAPH_BSZ:
+                return False
+        elif _PREFILL_GRAPH_ENABLE and qlen_c in _PREFILL_QLENS and bsz_c <= _MAX_PREFILL_GRAPH_BSZ:
+            pass
+        else:
+            return False
             return False
         if params.get("attn_mode", "flash_attn") != "flash_attn":
             return False
@@ -173,11 +185,11 @@ class DecodeGraphRunner:
         params.pop("gr_weighted", None)
         return h
 
-    def try_forward(self, x: torch.Tensor, params: dict) -> torch.Tensor | None:
+    def try_forward(self, x: torch.Tensor, params: dict, prefill_only: bool = False) -> torch.Tensor | None:
         if not self._can_graph(x, params):
             return None
 
-        bsz = x.shape[0]
+        bsz, qlen = x.shape[0], x.shape[1]
         bt = params["block_table"]
         bt_bucket = _pick_bt_bucket(bt.shape[1])
         if bt_bucket is None:
@@ -186,17 +198,25 @@ class DecodeGraphRunner:
         cs = params["cache_seqlens"]
         cs_cpu = cs if cs.device.type == "cpu" else cs.cpu()
         max_seq = int(cs_cpu.max().item()) if cs_cpu.numel() else 0
-        qsa_sparse = bool(self._qsa_threshold is not None and (max_seq + 1) > self._qsa_threshold)
+        qsa_sparse = bool(self._qsa_threshold is not None and (max_seq + qlen) > self._qsa_threshold)
         has_rs = bool(params.get("recurrent_states"))
         has_rslots = params.get("recurrent_slots") is not None
         has_rscan = params.get("recurrent_slots_scan") is not None
         exp_norm = params.get("export_state_norm_keys")
         exp_key = tuple(sorted(exp_norm)) if exp_norm else None
+        lto = params.get("last_tokens_only")
         cache = params["cache"]
 
-        if qsa_sparse and bsz == 1:
+        if qlen == 1 and qsa_sparse and bsz == 1:
             return None
-        key = (id(cache), bsz, bt_bucket, qsa_sparse, has_rs, has_rslots, has_rscan, exp_key)
+        seq_bucket = None
+        sparse_pos = None
+        if qlen > 1:
+            if qsa_sparse:
+                sparse_pos = tuple(int(v) for v in cs_cpu.tolist())
+            else:
+                seq_bucket = _pick_seq_bucket(max_seq + qlen, bt_bucket, self._qsa_threshold, False)
+        key = (id(cache), bsz, qlen, bt_bucket, qsa_sparse, seq_bucket, sparse_pos, has_rs, has_rslots, has_rscan, exp_key, lto, prefill_only)
         if self._failed_keys.get(key, 0) >= 2:
             return None
 
@@ -241,8 +261,13 @@ class DecodeGraphRunner:
             slot.graph.replay()
             if slot.export_states:
                 params["export_states"] = _clone_export_states(slot.export_states)
-            return slot.graph_out.clone()
+            return slot.graph_out if prefill_only else slot.graph_out.clone()
 
+        if qlen > 1:
+            pf_keys = [k for k in self._slots if k[2] > 1]
+            while len(pf_keys) >= int(os.environ.get("EXL3_MAX_PREFILL_GRAPHS", "32")):
+                self._slots.pop(pf_keys.pop(0), None)
+                self._stat_evicts += 1
         while len(self._slots) >= _MAX_CACHED_GRAPHS:
             self._slots.popitem(last = False)
             self._stat_evicts += 1
@@ -290,6 +315,10 @@ class DecodeGraphRunner:
             p_cap["recurrent_slots_scan"] = slot.static_rslots_scan_gpu
         if exp_norm:
             p_cap["export_state_norm_keys"] = exp_norm
+        if lto is not None:
+            p_cap["last_tokens_only"] = lto
+        if seq_bucket is not None:
+            p_cap["_graph_max_kv_len"] = seq_bucket
 
         pass
 
@@ -313,8 +342,12 @@ class DecodeGraphRunner:
                 p_run.pop("hc_pending", None)
                 p_run.pop("gr_weighted", None)
                 h = slot.static_x
-                for m in self.model.modules[self._start_idx :]:
-                    h = m.forward(h, p_run)
+                end_idx = (self.model.logit_layer_idx if exp_norm else self.model.last_kv_module_idx + 1) if prefill_only else len(self.model.modules)
+                logit_idx = self.model.logit_layer_idx
+                for idx in range(self._start_idx, end_idx):
+                    if idx == logit_idx and lto and h.shape[1] > lto:
+                        h = h[:, -lto:, :].contiguous()
+                    h = self.model.modules[idx].forward(h, p_run)
                 slot.graph_out = h
                 slot.export_states = p_run.get("export_states")
             torch.cuda.current_stream(dev).wait_stream(self._stream)
@@ -324,7 +357,7 @@ class DecodeGraphRunner:
             slot.graph.replay()
             if slot.export_states:
                 params["export_states"] = _clone_export_states(slot.export_states)
-            return slot.graph_out.clone()
+            return slot.graph_out if prefill_only else slot.graph_out.clone()
         except Exception as exc:
             self._failed_keys[key] = self._failed_keys.get(key, 0) + 1
             logger.debug("DecodeGraphRunner capture failed for %s: %s", key, exc)

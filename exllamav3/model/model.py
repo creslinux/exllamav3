@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 from functools import cached_property
 from typing import Callable
 import gc
@@ -390,6 +391,83 @@ class Model(Model_TPMixin, Model_LSMixin):
         return failures
 
 
+    def _should_chunk_prefill_graph(self, input_ids: torch.Tensor, params: dict) -> bool:
+        if self.loaded_tp or self.pipeline is not None:
+            return False
+        if input_ids.dim() != 2:
+            return False
+        bsz, qlen = input_ids.shape[0], input_ids.shape[1]
+        if bsz > 4 or qlen <= 64 or qlen in (64, 128, 256):
+            return False
+        if not getattr(self, "_decode_graph", None) or not self._decode_graph._eligible_model or not self._decode_graph._checked_model:
+            return False
+        if os.environ.get("EXL3_PREFILL_GRAPH", "1") == "0":
+            return False
+        if params.get("attn_mode", "flash_attn") != "flash_attn":
+            return False
+        if "block_table" not in params or "cache_seqlens" not in params or "cache" not in params:
+            return False
+        for bad in ("batch_shape", "past_len", "embeddings", "export_state_layers", "position_ids", "lora", "non_causal_spans", "capture", "capture_sens"):
+            if params.get(bad) is not None:
+                return False
+        if params.get("recurrent_history", False):
+            return False
+        return True
+
+    def _run_chunked_prefill_graph(self, input_ids: torch.Tensor, params: dict, is_forward: bool):
+        qlen = input_ids.shape[1]
+        orig_cs = params["cache_seqlens"]
+        orig_pos = params.get("positions")
+        orig_prev = params.get("prev_ids")
+        want_exp = "export_state_norm_keys" in params
+        exp_chunks = []
+        t0 = 0
+        out = None
+        while t0 < qlen:
+            rem = qlen - t0
+            if rem >= 256:
+                dt = 256
+            elif rem >= 128:
+                dt = 128
+            elif rem >= 64:
+                dt = 64
+            else:
+                dt = rem
+            t1 = t0 + dt
+            is_last = (t1 == qlen)
+            sub_ids = input_ids[:, t0:t1].contiguous()
+            sub_p = {k: v for k, v in params.items() if k not in ("dev_cache", "export_states", "hc_pending", "gr_weighted", "prev_ids", "cache_seqlens", "positions", "last_tokens_only", "export_state_norm_keys")}
+            sub_p["cache_seqlens"] = orig_cs if t0 == 0 else (orig_cs + t0)
+            if orig_pos is not None:
+                sub_p["positions"] = orig_pos if t0 == 0 else (orig_pos + t0)
+            if orig_prev is not None:
+                if t0 == 0:
+                    sub_p["prev_ids"] = orig_prev
+                else:
+                    p_w = orig_prev.shape[1]
+                    sub_p["prev_ids"] = torch.cat([orig_prev, input_ids[:, :t0]], dim = 1)[:, -p_w:].contiguous()
+            if want_exp:
+                sub_p["export_state_norm_keys"] = params["export_state_norm_keys"]
+            if is_last:
+                if "last_tokens_only" in params:
+                    sub_p["last_tokens_only"] = params["last_tokens_only"]
+                out = self.forward(sub_ids, sub_p) if is_forward else self.prefill(sub_ids, sub_p)
+            else:
+                if want_exp:
+                    sub_p["last_tokens_only"] = 1
+                    self.forward(sub_ids, sub_p)
+                else:
+                    self.prefill(sub_ids, sub_p)
+            if want_exp and "export_states" in sub_p and sub_p["export_states"] is not None:
+                exp_chunks.append(sub_p["export_states"])
+            t0 = t1
+        if exp_chunks:
+            if isinstance(exp_chunks[0], list):
+                params["export_states"] = [torch.cat([c[k] for c in exp_chunks], dim = 1) for k in range(len(exp_chunks[0]))]
+            elif isinstance(exp_chunks[0], dict):
+                params["export_states"] = {k: torch.cat([c[k] for c in exp_chunks], dim = 1) for k in exp_chunks[0]}
+        return out
+
     @torch.inference_mode
     def prefill(self, input_ids: torch.Tensor, params: dict | None = None):
         """
@@ -402,6 +480,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        if self._should_chunk_prefill_graph(input_ids, params):
+            return self._run_chunked_prefill_graph(input_ids, params, is_forward = False)
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)
@@ -412,7 +492,9 @@ class Model(Model_TPMixin, Model_LSMixin):
         else:
             for m in self._get_prefetch_layers:
                 m.prefetch(x, params)
-            y = self.prefill_ls(x, params)
+            y = self._decode_graph.try_forward(x, params, prefill_only = True)
+            if y is None:
+                y = self.prefill_ls(x, params)
             advance_recurrent_states(input_ids, params, self)
             return y
 
@@ -474,6 +556,8 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
+        if self._should_chunk_prefill_graph(input_ids, params):
+            return self._run_chunked_prefill_graph(input_ids, params, is_forward = True)
         if self.pipeline is not None:
             self.pipeline.flush()
         x = self.prepare_inputs(input_ids, params)

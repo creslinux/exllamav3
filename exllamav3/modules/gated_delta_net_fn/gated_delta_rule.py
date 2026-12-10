@@ -219,28 +219,18 @@ def gated_delta_rule_fn(
         k = k.view(bsz, seqlen, -1, k_head_dim)
         v = v.view(bsz, seqlen, -1, v_head_dim)
 
-        # (Grouped attn supported in fla-core now; batched B > 1 supported natively)
-        rows_out, rows_in = chunked_rows()
-        if bsz == 1:
-            so, si = rows_out[0], rows_in[0]
-            state = recurrent_state[si, 0].float().unsqueeze(0) if recurrent_state is not None else None
-            core_attn_out, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q, k, v, g, beta, state, save_state,
-            )
-            if save_state and state is not None:
-                recurrent_state[so, 0].copy_(new_state.squeeze(0))
+        # (Grouped attn supported in fla-core now; 100% GPU-only gather/scatter so CUDA graphs capture cleanly)
+        if recurrent_state is not None:
+            idx_out = recurrent_slots.long() if recurrent_slots is not None else buffered_arange(bsz, mixed_qkv.device).long()
+            idx_in = slots_in.long() if (history and slots_in is not None) else idx_out
+            state = recurrent_state.index_select(0, idx_in)[:, 0].float()
         else:
-            if recurrent_state is not None:
-                idx_in = torch.tensor(rows_in, dtype = torch.long, device = mixed_qkv.device)
-                state = recurrent_state.index_select(0, idx_in)[:, 0].float()
-            else:
-                state = None
-            core_attn_out, new_state = _chunked_scan(
-                chunk_gated_delta_rule, q, k, v, g, beta, state, save_state,
-            )
-            if save_state and state is not None:
-                for i, so in enumerate(rows_out):
-                    recurrent_state[so, 0].copy_(new_state[i])
+            state = None
+        core_attn_out, new_state = _chunked_scan(
+            chunk_gated_delta_rule, q, k, v, g, beta, state, save_state,
+        )
+        if save_state and state is not None:
+            recurrent_state[:, 0].index_copy_(0, idx_out, new_state.to(recurrent_state.dtype))
 
     # Fused recurrent rule
     else:
