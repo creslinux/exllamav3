@@ -1241,7 +1241,6 @@ class Generator:
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
