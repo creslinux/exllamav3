@@ -1346,7 +1346,6 @@ class Generator:
                 # Run one normal target step first; iterate_gen() will initialize MTP state.
                 return None
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1498,7 +1497,6 @@ class Generator:
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1840,7 +1838,6 @@ class Generator:
             logit_mapping.append(rows)
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             for seq in job.sequences:
                 kvp = seq.kv_position
@@ -2045,8 +2042,6 @@ class Generator:
                                 f_masks.append(job.logit_masks[f_idx])
                             f_idx += 1
                         if f_masks and not all(m.dtype == torch.int32 for m in f_masks):
-                            job.filter_futures.clear()
-                            job.logit_masks = f_masks
                             job.prepare_logit_mask()
                             job.prepare_sampling_past_ids()
                             fallbacks.append((slot_idx, job, tok_logits))
@@ -2054,7 +2049,8 @@ class Generator:
                             job.filter_futures.clear()
                             job.logit_masks.clear()
                             job.device_logit_mask = None
-                            gkey = (ss.mode, ss.inv_temp, ss.minp_log, ss.filters, ss.top_k, ss.top_p, ss.inv_temp_filter)
+                            mkey = (0, 0) if not f_masks else (1, min(m.shape[-1] for m in f_masks))
+                            gkey = (ss.mode, ss.inv_temp, ss.minp_log, ss.filters, ss.top_k, ss.top_p, ss.inv_temp_filter, mkey)
                             groups.setdefault(gkey, []).append((slot_idx, job, a, tok_logits, f_masks, ss))
                             if job.new_tokens < 1:
                                 first_tok_rows.append(a)
