@@ -2106,7 +2106,7 @@ class Generator:
                     if rows[-1] - rows[0] == G - 1 and all(rows[i] == rows[0] + i for i in range(G)):
                         g_logits = batch_logits[rows[0]:rows[-1] + 1, 0, :]
                     else:
-                        rows_t = torch.tensor(rows, dtype = torch.long, device = dev)
+                        rows_t = torch.tensor(rows, dtype = torch.long, pin_memory = True).to(dev, non_blocking = True)
                         g_logits = batch_logits[:, 0, :].index_select(0, rows_t)
                     if g_logits.dtype not in (torch.half, torch.float):
                         g_logits = g_logits.float()
@@ -2171,7 +2171,7 @@ class Generator:
 
                 finite_cpu = None
                 if first_tok_rows:
-                    ft_t = torch.tensor(first_tok_rows, dtype = torch.long, device = dev)
+                    ft_t = torch.tensor(first_tok_rows, dtype = torch.long, pin_memory = True).to(dev, non_blocking = True)
                     ok_gpu = torch.isfinite(batch_logits[:, 0, :].index_select(0, ft_t)).all()
                     finite_cpu = getattr(self, "_bs_finite_cpu", None)
                     if finite_cpu is None:

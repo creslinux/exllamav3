@@ -135,6 +135,8 @@ class SlicedMultiLinear:
                 self._captured_ptr_bufs = []
             self._captured_ptr_bufs.append(cpu)
             return cpu.to(self.device, non_blocking = True)
+        if torch.device(self.device).type == "cuda":
+            return torch.tensor(ptrs, dtype = torch.long, pin_memory = True).to(self.device, non_blocking = True)
         return torch.tensor(ptrs, dtype = torch.long, device = self.device)
 
     def q_cb(self):
