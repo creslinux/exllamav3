@@ -2,7 +2,9 @@ from __future__ import annotations
 from typing_extensions import override
 import math
 import os
+import os
 import torch
+_PLE_BATCH = os.environ.get("EXL3_PLE_BATCH", "1") != "0"
 import torch.nn.functional as F
 from .module import Module
 from .linear import Linear
@@ -687,7 +689,13 @@ class PLELayer(Module):
                 slots = [rs.slot for rs in rsg[:ids.shape[0]]]
             assert len(slots) == ids.shape[0]
             ctx = self.ple_embedding.context_len
-            prev_ids = torch.stack([id_state[s, :ctx] for s in slots])
+            if _PLE_BATCH and len(slots) > 1:
+                slots_cpu = torch.as_tensor(slots, dtype = torch.long)
+                prev_ids = id_state.index_select(0, slots_cpu)[:, :ctx]
+            elif len(slots) == 1:
+                prev_ids = id_state[slots[0], :ctx].unsqueeze(0)
+            else:
+                prev_ids = torch.stack([id_state[s, :ctx] for s in slots])
             return torch.cat((prev_ids, ids), dim = 1), rsl, slots
         assert params.get("position", 0) == 0, \
             "PLELayer requires recurrent states for forwards past position 0"
@@ -895,19 +903,45 @@ class PLELayer(Module):
         history, rsl, slots = self._state_history(ids, params)
         if rsl is not None:
             conv_state, id_state = rsl.get_state_tensors()
-            cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device) if win else None
-            delta, conv_stream = self.forward_streams(x, history, params, conv_state = cs)
-            for i, s in enumerate(slots):
+            if _PLE_BATCH and len(slots) > 1:
+                slots_cpu = torch.as_tensor(slots, dtype = torch.long)
+                if win:
+                    if conv_state.device == x.device:
+                        slots_cs = get_for_device(params, "recurrent_slots", x.device).long() if "recurrent_slots" in params else slots_cpu.to(x.device, non_blocking = True)
+                        cs = conv_state.index_select(0, slots_cs)[:, :, :win].contiguous()
+                    else:
+                        slots_cs = slots_cpu.to(conv_state.device)
+                        cs = conv_state.index_select(0, slots_cs)[:, :, :win].to(x.device, non_blocking = True).contiguous()
+                else:
+                    slots_cs = None
+                    cs = None
+                delta, conv_stream = self.forward_streams(x, history, params, conv_state = cs)
                 if save_history:
                     if conv_stream is not None:
                         w = min(conv_state.shape[-1], conv_stream.shape[-1])
-                        conv_state[s, :, -w:].copy_(conv_stream[i, :, -w:])
+                        src = conv_stream[:, :, -w:].to(device = conv_state.device, dtype = conv_state.dtype)
+                        conv_state[:, :, -w:].index_copy_(0, slots_cs, src)
                     wi = min(id_state.shape[-1], history.shape[-1])
-                    id_state[s, -wi:].copy_(history[i, -wi:])
+                    id_state[:, -wi:].index_copy_(0, slots_cpu, history[:, -wi:])
                 else:
                     if conv_stream is not None:
-                        conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
-                    id_state[s, :ctx].copy_(history[i, -ctx:])
+                        src = conv_stream[:, :, -win:].to(device = conv_state.device, dtype = conv_state.dtype)
+                        conv_state[:, :, :win].index_copy_(0, slots_cs, src)
+                    id_state[:, :ctx].index_copy_(0, slots_cpu, history[:, -ctx:])
+            else:
+                cs = torch.stack([conv_state[s, :, :win] for s in slots]).to(x.device) if win else None
+                delta, conv_stream = self.forward_streams(x, history, params, conv_state = cs)
+                for i, s in enumerate(slots):
+                    if save_history:
+                        if conv_stream is not None:
+                            w = min(conv_state.shape[-1], conv_stream.shape[-1])
+                            conv_state[s, :, -w:].copy_(conv_stream[i, :, -w:])
+                        wi = min(id_state.shape[-1], history.shape[-1])
+                        id_state[s, -wi:].copy_(history[i, -wi:])
+                    else:
+                        if conv_stream is not None:
+                            conv_state[s, :, :win].copy_(conv_stream[i, :, -win:])
+                        id_state[s, :ctx].copy_(history[i, -ctx:])
         else:
             delta, _ = self.forward_streams(x, history, params)
         keep = params.pop("ple_keep_rows", None)

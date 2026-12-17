@@ -827,13 +827,24 @@ class Generator:
                 deferred = prefilling
             else:
                 self.prefill_cooldown_left = self.prefill_cooldown
-                selected = prefilling[self.prefill_rotation % len(prefilling)]
-                self.prefill_rotation += 1
-                deferred = [job for job in prefilling if job is not selected]
+                if os.environ.get("EXL3_BATCHED_PREFILL", "1") != "0" and len(prefilling) >= 2:
+                    deferred = []
+                else:
+                    selected = prefilling[self.prefill_rotation % len(prefilling)]
+                    self.prefill_rotation += 1
+                    deferred = [job for job in prefilling if job is not selected]
         else:
             self.prefill_cooldown_left = 0
-        for job in list(self.active_jobs):
-            if any(job is d for d in deferred):
+        non_deferred = [job for job in list(self.active_jobs) if not any(job is d for d in deferred)]
+        batched_done = set()
+        if len(non_deferred) >= 2:
+            try:
+                batched_done = self._try_batched_prefill(non_deferred, chunk_size, results)
+            except Exception as e:
+                print(f"[BP-ERR] {type(e).__name__}: {e}", flush=True)
+                batched_done = set()
+        for job in non_deferred:
+            if job in batched_done:
                 continue
             try:
                 job.prefill(results, chunk_size)
@@ -1235,7 +1246,6 @@ class Generator:
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1341,7 +1351,6 @@ class Generator:
                 # Run one normal target step first; iterate_gen() will initialize MTP state.
                 return None
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1491,7 +1500,6 @@ class Generator:
         for job in self.active_jobs:
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             job_ids = job.get_input_ids_list()
             input_ids_list += job_ids
@@ -1832,7 +1840,6 @@ class Generator:
             logit_mapping.append(rows)
             if not job.is_prefill_done(): continue
             if job.time_first_token is None:
-                cuda_sync_active()
                 job.time_first_token = time.time()
             for seq in job.sequences:
                 kvp = seq.kv_position
@@ -1933,10 +1940,18 @@ class Generator:
                 else:
                     job.logit_masks.append(f.get_next_logit_mask())
 
-        # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed
-        for job in batch_jobs:
-            job.prepare_logit_mask()
-            job.prepare_sampling_past_ids()
+        # Prepare past IDs (for sequences that need them for repetition penalty etc.) and logit masks where needed.
+        # In the single-token non-draft fast path, eligible fused-only jobs defer mask upload to the batched
+        # sampler below so all bitmasks transfer in one H2D copy and sample in one fused CUDA kernel per config.
+        _use_batch_sample = (
+            draft_tokens is None
+            and batch_logits.shape[1] == 1
+            and os.environ.get("EXL3_BATCH_SAMPLE", "1") != "0"
+        )
+        if not _use_batch_sample:
+            for job in batch_jobs:
+                job.prepare_logit_mask()
+                job.prepare_sampling_past_ids()
 
         # TODO: Batch sampling
         # Pass to jobs to sample
@@ -1986,20 +2001,205 @@ class Generator:
                     (max(batch_size, 32), 1), dtype = torch.long, pin_memory = True
                 )
             launched = []
-            for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
-                if a == b: continue
-                token_logits = batch_logits[a:b, :, :]
-                sampled = job.receive_logits(token_logits)
-                next_token = sampled[0]
-                if next_token.is_cuda and next_token.numel() == 1:
-                    k = len(launched)
-                    pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
-                    sampled = (pinned[k:k + 1],) + sampled[1:]
-                launched.append((job, token_logits, sampled))
-            if launched:
-                self._sync_verify_pass(batch_logits.device)
-                # The sampled tokens are the next forward's inputs
-                self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
+            if _use_batch_sample:
+                from .sampler.custom import CustomSampler, SS_Fused
+                from ..ext import exllamav3_ext as _ext
+                from .job import NonFiniteLogits as _NonFiniteLogits
+                dev = batch_logits.device
+                dim = batch_logits.shape[-1]
+                actual_vocab = self.tokenizer.actual_vocab_size if self.tokenizer is not None else dim
+                groups = {}
+                fallbacks = []
+                first_tok_rows = []
+                slot_idx = 0
+                for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                    if a == b: continue
+                    tok_logits = batch_logits[a:b, :, :]
+                    smp = job.sampler
+                    eligible = (
+                        (b - a == 1)
+                        and len(job.sequences) == 1
+                        and job.forced_ids is None
+                        and not job.return_probs
+                        and job.return_top_tokens <= 0
+                        and job.new_tokens >= 0
+                        and not job.checkpoint
+                        and job.new_tokens >= job.min_new_tokens
+                        and isinstance(smp, CustomSampler)
+                        and smp.fused_only
+                    )
+                    if eligible:
+                        ss = smp.steps[0]
+                        if job.seed is not None and ss.mode != SS_Fused.MODE_GREEDY:
+                            eligible = False
+                    if eligible:
+                        f_idx = 0
+                        f_masks = []
+                        for f in job.filters:
+                            if not f.is_active:
+                                continue
+                            if f.use_background_worker():
+                                f_masks.append(job.filter_futures[f_idx].result())
+                            else:
+                                f_masks.append(job.logit_masks[f_idx])
+                            f_idx += 1
+                        if f_masks and not all(m.dtype == torch.int32 for m in f_masks):
+                            job.prepare_logit_mask()
+                            job.prepare_sampling_past_ids()
+                            fallbacks.append((slot_idx, job, tok_logits))
+                        else:
+                            job.filter_futures.clear()
+                            job.logit_masks.clear()
+                            job.device_logit_mask = None
+                            mkey = (0, 0) if not f_masks else (1, min(m.shape[-1] for m in f_masks))
+                            gkey = (ss.mode, ss.inv_temp, ss.minp_log, ss.filters, ss.top_k, ss.top_p, ss.inv_temp_filter, mkey)
+                            groups.setdefault(gkey, []).append((slot_idx, job, a, tok_logits, f_masks, ss))
+                            if job.new_tokens < 1:
+                                first_tok_rows.append(a)
+                    else:
+                        job.prepare_logit_mask()
+                        job.prepare_sampling_past_ids()
+                        fallbacks.append((slot_idx, job, tok_logits))
+                    slot_idx += 1
+
+                launched = [None] * slot_idx
+                p_off = 0
+                bm_off = 0
+
+                for gkey, items in groups.items():
+                    G = len(items)
+                    ss = items[0][5]
+                    rows = [it[2] for it in items]
+                    has_bm = any(it[4] for it in items)
+                    fused_mask = None
+                    fused_dim = min(dim, actual_vocab)
+                    if has_bm:
+                        W = max(m.shape[-1] for it in items for m in it[4])
+                        bm_cpu = getattr(self, "_bs_bm_cpu", None)
+                        bm_gpu = getattr(self, "_bs_bm_gpu", None)
+                        need_rows = bm_off + G
+                        if bm_cpu is None or bm_cpu.shape[0] < need_rows or bm_cpu.shape[1] < W or bm_gpu.device != dev:
+                            cap = max(need_rows, batch_size, 32)
+                            self._bs_bm_cpu = bm_cpu = torch.empty((cap, W), dtype = torch.int32, pin_memory = True)
+                            self._bs_bm_gpu = bm_gpu = torch.empty((cap, W), dtype = torch.int32, device = dev)
+                        for i, it in enumerate(items):
+                            fm = it[4]
+                            row_cpu = bm_cpu[bm_off + i]
+                            if not fm:
+                                row_cpu[:W].fill_(-1)
+                            else:
+                                w0 = fm[0].shape[-1]
+                                row_cpu[:w0].copy_(fm[0][0, :w0])
+                                if w0 < W:
+                                    row_cpu[w0:W].zero_()
+                                for m in fm[1:]:
+                                    wm = m.shape[-1]
+                                    row_cpu[:wm] &= m[0, :wm]
+                                    if wm < W:
+                                        row_cpu[wm:W].zero_()
+                        bm_gpu[bm_off:bm_off + G, :W].copy_(bm_cpu[bm_off:bm_off + G, :W], non_blocking = True)
+                        fused_mask = bm_gpu[bm_off:bm_off + G, :W]
+                        if not fused_mask.is_contiguous():
+                            fused_mask = fused_mask.contiguous()
+                        if W * 32 < fused_dim:
+                            fused_dim = W * 32
+                        bm_off += G
+
+                    if rows[-1] - rows[0] == G - 1 and all(rows[i] == rows[0] + i for i in range(G)):
+                        g_logits = batch_logits[rows[0]:rows[-1] + 1, 0, :]
+                    else:
+                        rows_t = torch.tensor(rows, dtype = torch.long, pin_memory = True).to(dev, non_blocking = True)
+                        g_logits = batch_logits[:, 0, :].index_select(0, rows_t)
+                    if g_logits.dtype not in (torch.half, torch.float):
+                        g_logits = g_logits.float()
+                    if not g_logits.is_contiguous():
+                        g_logits = g_logits.contiguous()
+
+                    ws_map = getattr(self, "_bs_ws", None)
+                    if ws_map is None:
+                        self._bs_ws = ws_map = {}
+                    ws_key = (dev, G)
+                    ws = ws_map.get(ws_key)
+                    if ws is None:
+                        ws = torch.empty((G * _ext.FUSED_SAMPLER_MAX_BLOCKS * 3,), dtype = torch.float, device = dev)
+                        ws_map[ws_key] = ws
+
+                    hist = None
+                    if ss.mode == SS_Fused.MODE_SAMPLE_FILTERS:
+                        h_map = getattr(self, "_bs_hist", None)
+                        if h_map is None:
+                            self._bs_hist = h_map = {}
+                        hist = h_map.get(ws_key)
+                        if hist is None:
+                            hist = torch.empty((G * _ext.FUSED_SAMPLER_HIST_STRIDE,), dtype = torch.uint8, device = dev)
+                            h_map[ws_key] = hist
+
+                    out_buf = getattr(self, "_bs_out", None)
+                    if out_buf is None or out_buf.shape[0] < p_off + G or out_buf.device != dev:
+                        self._bs_out = out_buf = torch.empty((max(p_off + G, 64), 1), dtype = torch.long, device = dev)
+                    out_slice = out_buf[p_off:p_off + G]
+
+                    rand_u32 = items[0][1].rng.randint(0, (1 << 32) - 1)
+                    _ext.fused_sampler(
+                        g_logits,
+                        None,
+                        fused_mask,
+                        out_slice,
+                        ws,
+                        fused_dim,
+                        ss.inv_temp,
+                        ss.minp_log,
+                        rand_u32,
+                        ss.mode,
+                        ss.filters,
+                        ss.top_k,
+                        ss.top_p,
+                        ss.inv_temp_filter,
+                        hist,
+                    )
+                    pinned[p_off:p_off + G].copy_(out_slice, non_blocking = True)
+                    for i, (s_idx, job, _a, tok_logits, _fm, _ss) in enumerate(items):
+                        launched[s_idx] = (job, tok_logits, (pinned[p_off + i:p_off + i + 1], None, None, None))
+                    p_off += G
+
+                for s_idx, job, tok_logits in fallbacks:
+                    sampled = job.receive_logits(tok_logits)
+                    next_token = sampled[0]
+                    if next_token.is_cuda and next_token.numel() == 1:
+                        pinned[p_off:p_off + 1].copy_(next_token.view(1, 1), non_blocking = True)
+                        sampled = (pinned[p_off:p_off + 1],) + sampled[1:]
+                        p_off += 1
+                    launched[s_idx] = (job, tok_logits, sampled)
+
+                finite_cpu = None
+                if first_tok_rows:
+                    ft_t = torch.tensor(first_tok_rows, dtype = torch.long, pin_memory = True).to(dev, non_blocking = True)
+                    ok_gpu = torch.isfinite(batch_logits[:, 0, :].index_select(0, ft_t)).all()
+                    finite_cpu = getattr(self, "_bs_finite_cpu", None)
+                    if finite_cpu is None:
+                        self._bs_finite_cpu = finite_cpu = torch.empty((1,), dtype = torch.bool, pin_memory = True)
+                    finite_cpu[0].copy_(ok_gpu, non_blocking = True)
+
+                if launched:
+                    self._sync_verify_pass(dev)
+                    if finite_cpu is not None and not bool(finite_cpu[0].item()):
+                        raise _NonFiniteLogits("Non-finite logits detected on first token in batched sampler")
+                    self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
+            else:
+                for job, a, b in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                    if a == b: continue
+                    token_logits = batch_logits[a:b, :, :]
+                    sampled = job.receive_logits(token_logits)
+                    next_token = sampled[0]
+                    if next_token.is_cuda and next_token.numel() == 1:
+                        k = len(launched)
+                        pinned[k:k + 1].copy_(next_token.view(1, 1), non_blocking = True)
+                        sampled = (pinned[k:k + 1],) + sampled[1:]
+                    launched.append((job, token_logits, sampled))
+                if launched:
+                    self._sync_verify_pass(batch_logits.device)
+                    # The sampled tokens are the next forward's inputs
+                    self.model.prefetch_tokens([t for _, _, s in launched for t in s[0].view(-1).tolist()])
 
             for job, token_logits, (next_token, next_k_tokens, next_k_probs, next_prob) in launched:
                 eos, sampled_token, rq = job.receive_sample(
@@ -2367,6 +2567,262 @@ class Generator:
             "error": error,
         })
 
+
+
+    def _try_batched_prefill(self, jobs: list, chunk_size: int | None, results: list) -> set:
+        if os.environ.get("EXL3_BATCHED_PREFILL", "1") == "0":
+            return set()
+        if self.pipeline is not None or self.dflash_draft or len(jobs) < 2:
+            return set()
+
+        from ..constants import PAGE_SIZE
+
+        ready = []
+        seen_uncached_pages = set()
+        for job in jobs:
+            if len(job.sequences) != 1 or job.embeddings or job.alt_rope_freqs is not None:
+                continue
+            seq = job.sequences[0]
+            if seq.prefill_complete:
+                continue
+            if job.time_first_prefill is None:
+                job.time_first_prefill = time.time()
+            cp_pos = job.recurrent_state.position if job.recurrent_state is not None else -1
+            prefill_start = seq.kv_position
+            prefill_end = min(((prefill_start + self.max_chunk_size) // PAGE_SIZE) * PAGE_SIZE, len(seq.sequence_ids) - 1)
+            p0 = prefill_start // PAGE_SIZE
+            p1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+            for local_idx in range(p0, p1):
+                if 0 <= cp_pos <= seq.kv_position:
+                    break
+                page = seq.allocated_pages[local_idx]
+                if page.kv_position == PAGE_SIZE:
+                    prefill_start = (local_idx + 1) * PAGE_SIZE
+                    seq.kv_position = prefill_start
+                    job.cached_pages += 1
+                    page.can_revert = False
+                else:
+                    break
+            p0 = prefill_start // PAGE_SIZE
+            for local_idx in range(p0, p1):
+                if 0 <= cp_pos <= seq.kv_position:
+                    break
+                page = seq.allocated_pages[local_idx]
+                if page.kv_position == PAGE_SIZE:
+                    prefill_end = local_idx * PAGE_SIZE
+                    break
+            if chunk_size is not None:
+                prefill_end = min(prefill_end, (prefill_start + chunk_size) // PAGE_SIZE * PAGE_SIZE)
+            min_batch_q = int(os.environ.get("EXL3_BATCHED_PREFILL_MIN_Q", "32"))
+            if prefill_end - prefill_start < min_batch_q:
+                continue
+            if self.recurrent_cache is None and prefill_start % PAGE_SIZE == 0:
+                continue
+            # Disjoint physical page check: never batch two jobs that would write into the same uncached KV page
+            up0 = prefill_start // PAGE_SIZE
+            up1 = (prefill_end + PAGE_SIZE - 1) // PAGE_SIZE
+            job_pages = {seq.allocated_pages[idx].page_index for idx in range(up0, up1)}
+            if job_pages & seen_uncached_pages:
+                continue
+            seen_uncached_pages.update(job_pages)
+            ready.append([job, seq, prefill_start, prefill_end, prefill_start, 0])
+
+        if len(ready) < 2:
+            return set()
+
+        ready = ready[: self.max_batch_size]
+        handled = set()
+        self._bp_hits = getattr(self, "_bp_hits", 0) + 1
+        self._bp_jobs = getattr(self, "_bp_jobs", 0) + len(ready)
+
+        dm = self.draft_model
+        reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+        to_output = reads_norm or self.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache"))
+        max_tokens_budget = chunk_size if chunk_size is not None else self.max_chunk_size
+        min_batch_q = int(os.environ.get("EXL3_BATCHED_PREFILL_MIN_Q", "32"))
+
+        def _emit_progress(it):
+            job = it[0]
+            if it[5]:
+                r = {
+                    "job": job,
+                    "stage": "prefill",
+                    "eos": False,
+                    "curr_progress": sum(sq.kv_position for sq in job.sequences),
+                    "max_progress": sum(len(sq.sequence_ids) - 1 for sq in job.sequences),
+                    "serial": job.serial_number,
+                }
+                if job.identifier is not None:
+                    r.update({"identifier": job.identifier})
+                results.append(r)
+
+        leftover = []
+        active = ready
+        while len(active) >= 2:
+            still_big = []
+            for it in active:
+                if it[3] - it[2] >= min_batch_q:
+                    still_big.append(it)
+                else:
+                    leftover.append(it)
+            active = still_big
+            if len(active) < 2:
+                break
+            K = len(active)
+            min_rem = min(it[3] - it[2] for it in active)
+            Q = min(min_rem, max_tokens_budget // K)
+            if Q < min_batch_q:
+                break
+            for it in active:
+                handled.add(it[0])
+
+            batch_ids = torch.cat([it[1].sequence_ids.torch_slice(it[2], it[2] + Q) for it in active], dim = 0)
+            max_pages = max(it[1].block_index_tensor.shape[1] for it in active)
+            bt = torch.zeros((K, max_pages), dtype = torch.int32)
+            for i, it in enumerate(active):
+                t = it[1].block_index_tensor
+                bt[i, : t.shape[1]].copy_(t[0])
+            cs = torch.tensor([it[2] for it in active], dtype = torch.int32)
+            rs = [it[0].recurrent_state.target for it in active] if self.target_recurrent else None
+
+            params = {
+                "attn_mode": "flash_attn",
+                "block_table": bt,
+                "cache": self.cache,
+                "cache_seqlens": cs,
+                "recurrent_states": rs,
+                "indexed_embeddings": [],
+            }
+            if self.prev_ids:
+                params["prev_ids"] = prev_ids([it[1] for it in active], [it[2] for it in active], self.prev_ids)
+            if dm:
+                params.update(dm.draft_verifier_params)
+            if to_output:
+                params["last_tokens_only"] = 1
+                self.model.forward(input_ids = batch_ids, params = params)
+            else:
+                self.model.prefill(input_ids = batch_ids, params = params)
+
+            exp_states = params.get("export_states")
+            next_active = []
+            for i, it in enumerate(active):
+                job, seq, cur_start, target_end, orig_start, prog = it
+                cur_end = cur_start + Q
+                if dm:
+                    p_i = {
+                        "block_table": seq.block_index_tensor,
+                        "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                        "export_states": [s[i : i + 1] for s in exp_states] if exp_states is not None else None,
+                    }
+                    job.update_draft_from_prefill(seq, batch_ids[i : i + 1], cur_start, cur_end, p_i)
+
+                seq.kv_position = cur_end
+                p0 = cur_start // PAGE_SIZE
+                p1 = cur_end // PAGE_SIZE
+                p2 = min(p1 + 1, len(seq.allocated_pages))
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    page.kv_position = min(max(cur_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
+                    page.prev_hash = None if local_idx == 0 else seq.allocated_pages[local_idx - 1].phash
+                    pf_a = max(local_idx * PAGE_SIZE, cur_start)
+                    pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, cur_end)
+                    pfp_a = pf_a - local_idx * PAGE_SIZE
+                    pfp_b = pf_b - local_idx * PAGE_SIZE
+                    if pfp_b > pfp_a:
+                        page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
+                    page.can_revert = False
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) and page.phash != seq.page_hashes[local_idx]:
+                        job.hash_completed_page(seq, local_idx)
+
+                prog += Q
+                if cur_end >= target_end:
+                    if seq.kv_position >= len(seq.sequence_ids) - 1:
+                        seq.prefill_complete = True
+                    if self.recurrent_cache is not None and seq.kv_position % PAGE_SIZE == 0 and seq.prefill_complete:
+                        job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+                    if prog:
+                        r = {
+                            "job": job,
+                            "stage": "prefill",
+                            "eos": False,
+                            "curr_progress": sum(sq.kv_position for sq in job.sequences),
+                            "max_progress": sum(len(sq.sequence_ids) - 1 for sq in job.sequences),
+                            "serial": job.serial_number,
+                        }
+                        if job.identifier is not None:
+                            r.update({"identifier": job.identifier})
+                        results.append(r)
+                else:
+                    it[2] = cur_end
+                    it[5] = prog
+                    next_active.append(it)
+            active = next_active
+
+        # Invariant: job.prefill() asserts seq.kv_position % PAGE_SIZE == 0.
+        # For any job we already touched (prog > 0) that stopped mid-page (cur_end < target_end
+        # and cur_end % PAGE_SIZE != 0), finish up to the next PAGE_SIZE boundary or target_end.
+        for it in leftover + active:
+            job, seq, cur_start, target_end, orig_start, prog = it
+            if prog > 0 and cur_start < target_end and (cur_start % PAGE_SIZE != 0):
+                next_boundary = ((cur_start // PAGE_SIZE) + 1) * PAGE_SIZE
+                cur_end = min(target_end, next_boundary)
+                Q = cur_end - cur_start
+                batch_ids = seq.sequence_ids.torch_slice(cur_start, cur_end)
+                params = {
+                    "attn_mode": "flash_attn",
+                    "block_table": seq.block_index_tensor,
+                    "cache": self.cache,
+                    "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                    "recurrent_states": [job.recurrent_state.target] if self.target_recurrent else None,
+                    "indexed_embeddings": [],
+                }
+                if self.prev_ids:
+                    params["prev_ids"] = prev_ids([seq], [cur_start], self.prev_ids)
+                if dm:
+                    params.update(dm.draft_verifier_params)
+                if to_output:
+                    params["last_tokens_only"] = 1
+                    self.model.forward(input_ids = batch_ids, params = params)
+                else:
+                    self.model.prefill(input_ids = batch_ids, params = params)
+                if dm:
+                    p_i = {
+                        "block_table": seq.block_index_tensor,
+                        "cache_seqlens": torch.tensor([cur_start], dtype = torch.int32),
+                        "export_states": params.get("export_states"),
+                    }
+                    job.update_draft_from_prefill(seq, batch_ids, cur_start, cur_end, p_i)
+                seq.kv_position = cur_end
+                p0 = cur_start // PAGE_SIZE
+                p1 = cur_end // PAGE_SIZE
+                p2 = min(p1 + 1, len(seq.allocated_pages))
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    page.kv_position = min(max(cur_end - local_idx * PAGE_SIZE, 0), PAGE_SIZE)
+                    page.prev_hash = None if local_idx == 0 else seq.allocated_pages[local_idx - 1].phash
+                    pf_a = max(local_idx * PAGE_SIZE, cur_start)
+                    pf_b = min(local_idx * PAGE_SIZE + PAGE_SIZE, cur_end)
+                    pfp_a = pf_a - local_idx * PAGE_SIZE
+                    pfp_b = pf_b - local_idx * PAGE_SIZE
+                    if pfp_b > pfp_a:
+                        page.sequence[:, pfp_a:pfp_b].copy_(seq.sequence_ids.torch_slice(pf_a, pf_b))
+                    page.can_revert = False
+                for local_idx in range(p0, p2):
+                    page = seq.allocated_pages[local_idx]
+                    if page.kv_position == PAGE_SIZE and local_idx < len(seq.page_hashes) and page.phash != seq.page_hashes[local_idx]:
+                        job.hash_completed_page(seq, local_idx)
+                it[2] = cur_end
+                it[5] = prog + Q
+                if cur_end >= target_end:
+                    if seq.kv_position >= len(seq.sequence_ids) - 1:
+                        seq.prefill_complete = True
+                    if self.recurrent_cache is not None and seq.kv_position % PAGE_SIZE == 0 and seq.prefill_complete:
+                        job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            _emit_progress(it)
+
+        return handled
 
     def iterate_start_jobs(self, results: list):
         """

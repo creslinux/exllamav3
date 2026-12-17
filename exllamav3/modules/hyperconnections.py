@@ -518,8 +518,10 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled C++ path is cheaper
     DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
+    TRITON_MIN_R = 1024          # Triton prefill fast path threshold; below this, C++ hc_mix_tiled avoids launch overhead
+    _tiled_ws_cache: dict = {}
 
     def __init__(
         self,
@@ -552,6 +554,7 @@ class GatedResidual(Module):
         self.next_site = None       # GatedResidual whose mix follows this site's apply_ (link_sites)
         self._ws_cache = None       # cached decode-class workspace views from g_tensor_cache
         self._xw_cache = None       # cached decode-class weighted stream view from g_tensor_cache
+        self._tiled_tables_cache = None  # cached int8 tables for batched tiled decode
 
     @staticmethod
     def _load_proj_weight(config: Config, key_prefix: str, device: torch.device | str) -> torch.Tensor:
@@ -639,7 +642,7 @@ class GatedResidual(Module):
         super().unload()
         self.norm_w_raw = self.norm_w = self.w_h = None
         self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = None
-        self._ws_cache = self._xw_cache = None
+        self._ws_cache = self._xw_cache = self._tiled_tables_cache = None
 
     @override
     def get_tensors(self):
@@ -721,7 +724,25 @@ class GatedResidual(Module):
             return None
         return xw
 
-    def _tiled_tables(self, ws):
+    def _tiled_tables(self, ws, cache_tables: bool = False):
+        if cache_tables:
+            cached = self._tiled_tables_cache
+            if cached is not None and cached[0].device == self.proj_h.device:
+                return cached
+            H, Dh = self.hc_mult, self.hidden_size
+            Mpad = self.proj_h.shape[0]
+            dev = self.proj_h.device
+            proj_i8 = torch.empty((2, Mpad, H * Dh), dtype = torch.int8, device = dev)
+            proj_sb = torch.empty((Mpad,), dtype = torch.float, device = dev)
+            ext.det_quant_weight(self.proj_h, proj_i8, proj_sb)
+            up = torch.empty((H * Dh, self.rank), dtype = torch.half, device = dev).view(H, Dh // 4, 4, self.rank)
+            up.copy_(self.upx_h.permute(0, 1, 3, 2))
+            up = up.view(H * Dh, self.rank)
+            up_i8 = torch.empty((2, H * Dh, self.rank), dtype = torch.int8, device = dev)
+            up_sb = torch.empty((H * Dh,), dtype = torch.float, device = dev)
+            ext.det_quant_weight(up, up_i8, up_sb)
+            self._tiled_tables_cache = (proj_i8, proj_sb, up_i8, up_sb)
+            return self._tiled_tables_cache
         """Per-call int8 hi/lo tables (+ per-row fp32 scales) for the tiled kernel, derived from
         the resident fp16 tables: det_quant_weight / det_quant_upx are deterministic per-row splits,
         so the bytes match a stored copy."""
@@ -755,7 +776,7 @@ class GatedResidual(Module):
         xw = self._weighted_copy(s3, params)
 
         pend = params.get("hc_pending") if params is not None else None
-        if R > self.FUSED_MAX_R and self._use_fast_mix(params):
+        if R >= self.TRITON_MIN_R and self._use_fast_mix(params):
             from .gated_residual_triton import gr_mix_triton
             y_prev = post_prev = None
             can_fold = (
@@ -851,29 +872,52 @@ class GatedResidual(Module):
                     if pend[0].data_ptr() != s3.data_ptr():
                         _warn_hc_pending_mismatch(pend, streams)
                     hc_flush(params)
-                # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
-                # reuses segments across chunk sizes), never statics
-                def ws(shape, dtype):
-                    numel = math.prod(shape)
-                    buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
-                    return buf[: numel].view(shape)
                 Mpad = self.proj_h.shape[0]
-                proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
-                post = ws((R, H), torch.float) if self.use_combine else None
-                mixed = ws((R, Dh), torch.half)
-                for r0 in range(0, R, sub):
-                    r1 = min(r0 + sub, R)
-                    Rn = r1 - r0
-                    S = ext.gr_mix_tiled_slices(Rn, Dh, Mpad)
-                    Rpad = -(-Rn // 64) * 64
+                if cached and R <= self.TRITON_MIN_R:
+                    proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(None, cache_tables = True)
+                    S = ext.gr_mix_tiled_slices(R, Dh, Mpad)
+                    Rpad = -(-R // 64) * 64
+                    # Use g_tensor_cache.get_bucketed (never evicted/freed) so captured CUDA graphs
+                    # never hold dangling workspace pointers across dynamic batch sizes.
+                    if self.use_combine:
+                        post0 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_t_post").view(R, H)
+                        post1 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_t_post_b").view(R, H)
+                        post = post1 if (post_prev is not None and post0.data_ptr() == post_prev.data_ptr()) else post0
+                    else:
+                        post = None
+                    mixed = g_tensor_cache.get_bucketed(dev, R * Dh, torch.half, "gr_t_mixed").view(R, Dh)
+                    b0 = g_tensor_cache.get_bucketed(dev, S * Rpad * Mpad, torch.float, "gr_t_b0").view(S, Rpad, Mpad)
+                    b1 = g_tensor_cache.get_bucketed(dev, S * Rpad, torch.float, "gr_t_b1").view(S, Rpad)
+                    b2 = g_tensor_cache.get_bucketed(dev, R * H, torch.float, "gr_t_b2").view(R, H)
+                    b3 = g_tensor_cache.get_bucketed(dev, 2 * R * self.rank, torch.int8, "gr_t_b3").view(2, R, self.rank)
+                    b4 = g_tensor_cache.get_bucketed(dev, R * (self.rank // 64), torch.float, "gr_t_b4").view(R, self.rank // 64)
                     ext.gr_mix_tiled(
-                        s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
-                        ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
-                        ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
-                        post[r0:r1] if post is not None else None, mixed[r0:r1],
-                        y_prev[r0:r1] if y_prev is not None else None,
-                        post_prev[r0:r1] if post_prev is not None else None,
+                        s3, self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                        b0, b1, b2, b3, b4, post, mixed, y_prev, post_prev,
                     )
+                else:
+                    # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
+                    # reuses segments across chunk sizes), never statics
+                    def ws(shape, dtype):
+                        numel = math.prod(shape)
+                        buf = torch.empty((1 << (numel - 1).bit_length(),), dtype = dtype, device = dev)
+                        return buf[: numel].view(shape)
+                    proj_i8, proj_sb, up_i8, up_sb = self._tiled_tables(ws)
+                    post = ws((R, H), torch.float) if self.use_combine else None
+                    mixed = ws((R, Dh), torch.half)
+                    for r0 in range(0, R, sub):
+                        r1 = min(r0 + sub, R)
+                        Rn = r1 - r0
+                        S = ext.gr_mix_tiled_slices(Rn, Dh, Mpad)
+                        Rpad = -(-Rn // 64) * 64
+                        ext.gr_mix_tiled(
+                            s3[r0:r1], self.w_h, proj_i8, proj_sb, up_i8, up_sb, self.rms_eps, self.proj_m,
+                            ws((S, Rpad, Mpad), torch.float), ws((S, Rpad), torch.float), ws((Rn, H), torch.float),
+                            ws((2, Rn, self.rank), torch.int8), ws((Rn, self.rank // 64), torch.float),
+                            post[r0:r1] if post is not None else None, mixed[r0:r1],
+                            y_prev[r0:r1] if y_prev is not None else None,
+                            post_prev[r0:r1] if post_prev is not None else None,
+                        )
             else:
                 if pend is not None:
                     if pend[0].data_ptr() != s3.data_ptr():
@@ -945,7 +989,7 @@ class GatedResidual(Module):
         # site's mix so hc_apply is fused (no separate launch or xw copy). Any non-GatedResidual
         # reader, device boundary, or MTP state tap flushes params["hc_pending"] via hc_flush().
         can_defer_prefill = (
-            R > self.FUSED_MAX_R
+            R >= self.TRITON_MIN_R
             and nxt is not None and nxt.w_h is not None and nxt.w_h.device == x.device
             and nxt.tiled
         )
