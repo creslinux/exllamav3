@@ -49,6 +49,9 @@ def _clone_export_states(es):
 class _GraphSlot:
     __slots__ = (
         "graph",
+        "prefix_graph",
+        "static_emb_gpu",
+        "prefix_out",
         "static_x",
         "static_bt",
         "static_cs_cpu",
@@ -63,6 +66,9 @@ class _GraphSlot:
 
     def __init__(self):
         self.graph = None
+        self.prefix_graph = None
+        self.static_emb_gpu = None
+        self.prefix_out = None
         self.static_x = None
         self.static_bt = None
         self.static_cs_cpu = None
@@ -85,6 +91,8 @@ class DecodeGraphRunner:
         self._checked_model = False
         self._eligible_model = False
         self._start_idx: int = 1
+        self._ple_idx: int = -1
+        self._has_prefix_graph: bool = False
         self._qsa_threshold: int | None = None
         self._pool = None
         self._stream: torch.cuda.Stream | None = None
@@ -104,6 +112,8 @@ class DecodeGraphRunner:
         self._checked_model = False
         self._eligible_model = False
         self._start_idx = 1
+        self._ple_idx = -1
+        self._has_prefix_graph = False
         self._qsa_threshold = None
 
     def _inspect_model(self):
@@ -123,10 +133,12 @@ class DecodeGraphRunner:
 
         from ..modules.ngram_embedding import NGramEmbedding
         start_idx = 1
+        ple_indices = []
         qsa_thr = None
         for idx, m in enumerate(mods):
             has_ngram = isinstance(m, NGramEmbedding) or isinstance(getattr(m, "ple_embedding", None), NGramEmbedding)
             if has_ngram:
+                ple_indices.append(idx)
                 start_idx = max(start_idx, idx + 1)
             attn = getattr(m, "attn", None)
             qsa = getattr(attn, "qsa_indexer", None) if attn is not None else None
@@ -138,6 +150,12 @@ class DecodeGraphRunner:
             return
 
         self._start_idx = start_idx
+        self._ple_idx = ple_indices[0] if len(ple_indices) == 1 else -1
+        self._has_prefix_graph = (
+            os.environ.get("EXL3_PREFIX_GRAPH", "1") != "0"
+            and self._ple_idx >= 2
+            and self._ple_idx == start_idx - 1
+        )
         self._qsa_threshold = qsa_thr
         self._eligible_model = True
 
@@ -248,9 +266,6 @@ class DecodeGraphRunner:
                     f"evicts={self._stat_evicts} slots={len(self._slots)}/{_MAX_CACHED_GRAPHS} "
                     f"last_bsz={bsz} bt={bt_bucket}"
                 )
-            h_pre = self._run_prefix(x, params)
-            slot.static_x.copy_(h_pre)
-
             slot.static_cs_cpu.copy_(cs_cpu)
             cs_dev = get_for_device(params, "cache_seqlens", dev)
             slot.static_cs_gpu.copy_(cs_dev)
@@ -278,6 +293,19 @@ class DecodeGraphRunner:
                     if hasattr(l, "spec_shape"):
                         l.spec_shape = (bsz, qlen, 1)
 
+            if slot.prefix_graph is not None:
+                from ..modules.hyperconnections import hc_flush
+                h0 = self.model.modules[0].forward(x, params)
+                slot.static_emb_gpu.copy_(h0, non_blocking = True)
+                slot.prefix_graph.replay()
+                h_pre = self.model.modules[self._ple_idx].forward(slot.prefix_out, params)
+                hc_flush(params)
+                params.pop("gr_weighted", None)
+                slot.static_x.copy_(h_pre)
+            else:
+                h_pre = self._run_prefix(x, params)
+                slot.static_x.copy_(h_pre)
+
             slot.graph.replay()
             if slot.export_states:
                 params["export_states"] = _clone_export_states(slot.export_states)
@@ -297,10 +325,13 @@ class DecodeGraphRunner:
         if self._stream is None:
             self._stream = torch.cuda.Stream(device = dev)
 
-        h_pre = self._run_prefix(x, params)
-
         slot = _GraphSlot()
-        slot.static_x = h_pre.detach().clone()
+        if not self._has_prefix_graph:
+            h_pre = self._run_prefix(x, params)
+            slot.static_x = h_pre.detach().clone()
+        else:
+            h0 = self.model.modules[0].forward(x, params)
+            slot.static_emb_gpu = h0.to(dev).detach().clone()
         slot.static_bt = torch.zeros((bsz, bt_bucket), dtype = torch.int32, device = dev)
         slot.static_bt[:, : bt.shape[1]].copy_(bt)
         slot.static_cs_cpu = torch.empty((bsz,), dtype = torch.int32, pin_memory = True)
@@ -361,6 +392,28 @@ class DecodeGraphRunner:
         assert get_for_device(p_cap, "block_table", dev).data_ptr() == slot.static_bt.data_ptr()
 
         try:
+            if self._has_prefix_graph:
+                from ..modules.hyperconnections import hc_flush
+                self._stream.wait_stream(torch.cuda.current_stream(dev))
+                pg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(pg, pool = self._pool, stream = self._stream):
+                    p_pre = dict(p_cap)
+                    p_pre.pop("hc_pending", None)
+                    p_pre.pop("gr_weighted", None)
+                    hp = slot.static_emb_gpu
+                    for idx in range(1, self._ple_idx):
+                        hp = self.model.modules[idx].forward(hp, p_pre)
+                    hc_flush(p_pre)
+                    p_pre.pop("gr_weighted", None)
+                    slot.prefix_out = hp
+                torch.cuda.current_stream(dev).wait_stream(self._stream)
+                slot.prefix_graph = pg
+                slot.prefix_graph.replay()
+                h_pre = self.model.modules[self._ple_idx].forward(slot.prefix_out, params)
+                hc_flush(params)
+                params.pop("gr_weighted", None)
+                slot.static_x = h_pre.detach().clone()
+
             self._stream.wait_stream(torch.cuda.current_stream(dev))
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool = self._pool, stream = self._stream):
